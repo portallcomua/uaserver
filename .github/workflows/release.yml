@@ -61,14 +61,9 @@ jobs:
           if (!$root) { throw 'MariaDB archive structure was not recognized.' }
           Copy-Item "$($root.FullName)\*" "$env:STAGE\bin\mysql" -Recurse -Force
           if (!(Test-Path "$env:STAGE\bin\mysql\bin\mysqld.exe")) { throw 'MariaDB server executable is missing.' }
-          Push-Location "$env:STAGE\bin\mysql"
-          try {
-            & ".\bin\mariadb-install-db.exe" "--datadir=$env:STAGE\bin\mysql\data" "--password=" "--port=3306" "--silent"
-            if ($LASTEXITCODE -ne 0) { throw 'MariaDB initial data directory creation failed.' }
-          } finally {
-            Pop-Location
-          }
-          if (!(Test-Path "$env:STAGE\bin\mysql\data\mysql")) { throw 'MariaDB system tables were not initialized.' }
+          if (!(Test-Path "$env:STAGE\bin\mysql\bin\mariadb-install-db.exe")) { throw 'MariaDB first-run initializer is missing.' }
+          # The data directory is deliberately NOT initialized on the build runner.
+          # UAServer initializes it on the user's current drive at first launch.
 
       - name: Download official Nginx and phpMyAdmin
         shell: pwsh
@@ -145,10 +140,10 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           @'
-          UAServer Free 8.5.1
+          UAServer Free 8.5.2
           Portable local web server.
           Start UAServer.exe. Put websites in the www folder.
-          MariaDB system tables are initialized and the database directory is empty.
+          MariaDB initializes its system tables on first launch at the current location.
           PHP 8.5 and PHP 7.4, MariaDB, Nginx and phpMyAdmin are included.
           '@ | Set-Content "$env:STAGE\README.txt" -Encoding UTF8
           Compress-Archive -Path "$env:STAGE\*" -DestinationPath "$env:OUT\UAServer-Full.zip" -CompressionLevel Optimal
@@ -158,8 +153,8 @@ jobs:
       - name: Publish test release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v8.5.1-portable-test-20261127-k
-          name: UAServer Free 8.5.1 — portable test build K
+          tag_name: v8.5.2-portable-20261129
+          name: UAServer Free 8.5.2 — portable release
           target_commitish: main
           make_latest: true
           generate_release_notes: true
