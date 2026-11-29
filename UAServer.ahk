@@ -2,6 +2,25 @@
 #SingleInstance Force
 Persistent()
 
+; Захист від одночасного запуску копій з різних дисків/папок.
+; Це важливо для флешки: другий екземпляр не повинен зупиняти
+; MariaDB першого екземпляра.
+global UAServerInstanceMutex := DllCall(
+    "CreateMutexW",
+    "ptr", 0,
+    "int", 1,
+    "str", "Local\\UAServerFree_MainInstance",
+    "ptr"
+)
+if DllCall("GetLastError", "uint") = 183 {
+    MsgBox(
+        "UAServer Free вже запущений. Знайдіть його значок біля годинника Windows.",
+        "UAServer Free",
+        "Iconi"
+    )
+    ExitApp()
+}
+
 ; ============================================================
 ; UAServer Free 8.5.1
 ; Основа: UAServer Free 8.5
@@ -275,7 +294,7 @@ WritePhpConfig() {
     global PhpDir, PhpIni, TmpDir, LogsDir
 
     if FileExist(PhpIni)
-        return true
+        return RefreshPortablePhpConfig()
 
     extDir := NginxPath(PhpDir "\ext")
     sessionDir := NginxPath(TmpDir "\session")
@@ -343,6 +362,58 @@ WritePhpConfig() {
     WriteTextFile(PhpIni, conf)
 
     return true
+}
+
+; Оновлює лише абсолютні шляхи в наявному php.ini.
+; Інші налаштування користувача залишаються без змін.
+RefreshPortablePhpConfig() {
+    global PhpIni, PhpDir, TmpDir, LogsDir
+
+    try content := FileRead(PhpIni, "UTF-8")
+    catch
+        return false
+
+    extDir := NginxPath(PhpDir "\ext")
+    sessionDir := NginxPath(TmpDir "\session")
+    errorLog := NginxPath(LogsDir "\php_error.log")
+
+    lines := StrSplit(content, "`n")
+    foundExtension := false
+    foundSession := false
+    foundError := false
+
+    for index, line in lines {
+        trimmed := Trim(line)
+
+        if RegExMatch(trimmed, "i)^extension_dir\s*=") {
+            lines[index] := 'extension_dir = "' extDir '"'
+            foundExtension := true
+        } else if RegExMatch(trimmed, "i)^session\.save_path\s*=") {
+            lines[index] := 'session.save_path = "' sessionDir '"'
+            foundSession := true
+        } else if RegExMatch(trimmed, "i)^error_log\s*=") {
+            lines[index] := 'error_log = "' errorLog '"'
+            foundError := true
+        }
+    }
+
+    if !foundExtension
+        lines.Push('extension_dir = "' extDir '"')
+    if !foundSession
+        lines.Push('session.save_path = "' sessionDir '"')
+    if !foundError
+        lines.Push('error_log = "' errorLog '"')
+
+    updated := ""
+    for line in lines
+        updated .= line "`n"
+
+    try {
+        WriteTextFile(PhpIni, updated)
+        return true
+    } catch {
+        return false
+    }
 }
 
 OpenPhpIni(*) {
@@ -498,6 +569,77 @@ WriteNginxConfig() {
         . "}`n"
 
     WriteTextFile(NginxConf, conf)
+}
+
+; ============================================================
+; MYSQL: ПЕРША ІНІЦІАЛІЗАЦІЯ НА ПОТОЧНОМУ ДИСКУ
+; ============================================================
+
+EnsureMysqlData() {
+    global MysqlDir, MysqlPort
+
+    dataDir := MysqlDir "\data"
+    systemTables := dataDir "\mysql"
+
+    if DirExist(systemTables)
+        return true
+
+    ; Не ініціалізуємо поверх невідомих файлів: це захищає
+    ; наявні бази від випадкового перезапису.
+    hasFiles := false
+    if DirExist(dataDir) {
+        loop files dataDir "\*", "F" {
+            hasFiles := true
+            break
+        }
+    } else {
+        DirCreate(dataDir)
+    }
+
+    if hasFiles
+        throw Error(
+            "У папці MariaDB є файли, але немає системної папки mysql."
+            . "`nІніціалізацію зупинено для захисту даних: " dataDir
+        )
+
+    installerExe := MysqlDir "\bin\mariadb-install-db.exe"
+    if !FileExist(installerExe)
+        installerExe := MysqlDir "\bin\mysql_install_db.exe"
+
+    if !FileExist(installerExe)
+        throw Error("Не знайдено програму першої ініціалізації MariaDB: " installerExe)
+
+    dataArg := NginxPath(dataDir)
+    command := '"' installerExe '" --datadir="' dataArg '" --password= --port=' MysqlPort ' --silent'
+
+    result := RunWait(command, MysqlDir, "Hide")
+
+    if result != 0 || !DirExist(systemTables)
+        throw Error(
+            "Не вдалося створити системні таблиці MariaDB."
+            . "`nКод завершення: " result
+            . "`nКаталог: " dataDir
+        )
+
+    return true
+}
+
+; ============================================================
+; ДІАГНОСТИКА ЗАПУСКУ
+; ============================================================
+
+WriteStartupLog(message) {
+    global LogsDir
+    try {
+        if !DirExist(LogsDir)
+            DirCreate(LogsDir)
+        FileAppend(
+            FormatTime(, "yyyy-MM-dd HH:mm:ss") " | " message "`r`n",
+            LogsDir "\uaserver_startup.log",
+            "UTF-8"
+        )
+    } catch {
+    }
 }
 
 ; ============================================================
@@ -960,9 +1102,17 @@ StartServer(*) {
     }
 
     try {
+        WriteStartupLog("=== Start requested. BaseDir=" BaseDir " ===")
         WritePhpConfig()
+        WriteStartupLog("PHP configuration ready: " PhpIni)
+
+        EnsureMysqlData()
         WriteMysqlConfig()
+        WriteStartupLog("MariaDB configuration ready: " MysqlIni)
+
         WriteNginxConfig()
+        WriteStartupLog("Nginx configuration ready: " NginxConf)
+
         BuildStartPage()
 
         nginxPrefix := NginxPath(NginxDir) "/"
@@ -972,7 +1122,8 @@ StartServer(*) {
         testResult := RunWait(testCommand, NginxDir, "Hide")
 
         if testResult != 0
-            throw Error("Nginx не пройшов перевірку конфігурації. Перевір logs/nginx_error.log.")
+            throw Error("Nginx не пройшов перевірку конфігурації. Код: " testResult ". Перевір logs/nginx_error.log.")
+        WriteStartupLog("Nginx config test passed.")
 
         ; PHP FastCGI.
         phpCommand := '"' PhpExe '" -b 127.0.0.1:' PhpPort ' -c "' PhpIni '"'
@@ -982,7 +1133,8 @@ StartServer(*) {
         Sleep(700)
 
         if !ProcessExist(PhpPID)
-            throw Error("PHP FastCGI не запустився.")
+            throw Error("PHP FastCGI не запустився. Перевір logs/php_error.log.")
+        WriteStartupLog("PHP FastCGI started. PID=" PhpPID)
 
         ; Перед запуском MariaDB перевіряємо,
         ; чи немає вже активного процесу цього UAServer.
@@ -1008,6 +1160,7 @@ StartServer(*) {
             ; Чекаємо реальної готовності SQL-сервера.
             if !WaitForMysqlReady(25000) {
                 logPath := BaseDir "\logs\mysql_error.log"
+                WriteStartupLog("MariaDB readiness timeout. See " logPath)
 
                 throw Error(
                     "MariaDB не стала доступною протягом 25 секунд."
@@ -1021,6 +1174,7 @@ StartServer(*) {
             if actualMysqlPID
                 MysqlPID := actualMysqlPID
         }
+        WriteStartupLog("MariaDB ready. PID=" MysqlPID)
 
         ; Nginx запускаємо тільки після готовності бази.
         nginxCommand := '"' NginxExe '" -p "' nginxPrefix '" -c "' NginxConf '"'
@@ -1031,6 +1185,7 @@ StartServer(*) {
 
         if !ProcessExist(NginxPID)
             throw Error("Nginx не запустився. Перевір logs/nginx_error.log.")
+        WriteStartupLog("Nginx started. PID=" NginxPID)
 
         ServerStarted := true
 
@@ -1045,6 +1200,7 @@ StartServer(*) {
 
     } catch as err {
         ServerStarted := false
+        WriteStartupLog("STARTUP ERROR: " err.Message)
 
         ; При помилці намагаємося штатно зупинити
         ; тільки процеси цього UAServer.
@@ -1149,6 +1305,7 @@ StopServer(*) {
     }
 
     ServerStarted := false
+    WriteStartupLog("Stop requested. MariaDB PID=" MysqlPID)
 
     UpdateMenu()
 
