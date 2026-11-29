@@ -22,7 +22,7 @@ if DllCall("GetLastError", "uint") = 183 {
 }
 
 ; ============================================================
-; UAServer Free 8.5.1
+; UAServer Free 8.5.2
 ; Основа: UAServer Free 8.5
 ; Виправлено керування MariaDB / MySQL
 ; Портативний локальний сервер
