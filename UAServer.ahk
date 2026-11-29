@@ -29,7 +29,7 @@ if DllCall("GetLastError", "uint") = 183 {
 ; ============================================================
 
 global AppName := "UAServer Free"
-global AppVersion := "8.5.1"
+global AppVersion := "8.5.2"
 global BaseDir := A_ScriptDir
 
 global CurPort := 80
