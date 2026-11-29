@@ -6,7 +6,7 @@ FullUrl := "https://github.com/portallcomua/uaserver/releases/latest/download/UA
 
 ; На ПК з диском D використовуємо звичний шлях.
 ; Якщо диска D немає — пропонуємо папку Документи.
-if DriveExist("D:")
+if InStr(DriveGetList(), "D")
     DefaultDir := "D:\UAServer"
 else
     DefaultDir := A_MyDocuments "\UAServer"
