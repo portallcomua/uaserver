@@ -9,7 +9,7 @@ global UAServerInstanceMutex := DllCall(
     "CreateMutexW",
     "ptr", 0,
     "int", 1,
-    "str", "Local\\UAServerFree_MainInstance",
+    "str", "Local\UAServerFree_MainInstance",
     "ptr"
 )
 if DllCall("GetLastError", "uint") = 183 {
