@@ -29,7 +29,7 @@ if DllCall("GetLastError", "uint") = 183 {
 ; ============================================================
 
 global AppName := "UAServer Free"
-global AppVersion := "8.5.2"
+global AppVersion := "8.5.3"
 global BaseDir := A_ScriptDir
 
 global CurPort := 80
@@ -588,7 +588,7 @@ EnsureMysqlData() {
     ; наявні бази від випадкового перезапису.
     hasFiles := false
     if DirExist(dataDir) {
-        loop files dataDir "\*", "F" {
+        loop files dataDir "\*", "FD" {
             hasFiles := true
             break
         }
@@ -1089,17 +1089,8 @@ StartServer(*) {
         return
     }
 
-    if !DirExist(MysqlDir "\data") {
-        MsgBox(
-            L(
-                "Не знайдено папку баз даних:`n" MysqlDir "\data",
-                "Database folder not found:`n" MysqlDir "\data"
-            ),
-            "UAServer",
-            "Iconx"
-        )
-        return
-    }
+    ; Каталог data може бути відсутній у чистому портативному пакеті.
+    ; EnsureMysqlData() створить його на поточному носії під час першого запуску.
 
     try {
         WriteStartupLog("=== Start requested. BaseDir=" BaseDir " ===")
