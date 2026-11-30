@@ -140,7 +140,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           @'
-          UAServer Free 8.5.2
+          UAServer Free 8.5.3
           Portable local web server.
           Start UAServer.exe. Put websites in the www folder.
           MariaDB initializes its system tables on first launch at the current location.
@@ -153,8 +153,8 @@ jobs:
       - name: Publish test release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v8.5.2-portable-20261129
-          name: UAServer Free 8.5.2 — portable release
+          tag_name: v8.5.3-portable-20261130
+          name: UAServer Free 8.5.3 — portable release
           target_commitish: main
           make_latest: true
           generate_release_notes: true
