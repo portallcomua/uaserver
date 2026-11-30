@@ -129,8 +129,10 @@ jobs:
           if (!(Test-Path "$env:STAGE\UAServer.exe")) { Get-ChildItem $env:STAGE; throw 'UAServer.exe compilation failed.' }
           if ((Get-Item "$env:STAGE\UAServer.exe").Length -lt 100000) { throw 'UAServer.exe is unexpectedly small.' }
 
-          & $compiler.FullName /in "$env:GITHUB_WORKSPACE\installer\UAServer-Online.ahk" /out "$env:OUT\UAServer-Online.exe" /icon "$env:GITHUB_WORKSPACE\logo.ico" /base $base.FullName /silent verbose
-          $deadline = (Get-Date).AddSeconds(90)
+          $onlineCompilerPath = Join-Path $env:RUNNER_TEMP "Ahk2Exe-Online.exe"
+          Copy-Item $compiler.FullName $onlineCompilerPath -Force
+          & $onlineCompilerPath /in "$env:GITHUB_WORKSPACE\installer\UAServer-Online.ahk" /out "$env:OUT\UAServer-Online.exe" /icon "$env:GITHUB_WORKSPACE\logo.ico" /base $base.FullName /silent verbose
+          $deadline = (Get-Date).AddSeconds(30)
           while (!(Test-Path "$env:OUT\UAServer-Online.exe") -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
           if (!(Test-Path "$env:OUT\UAServer-Online.exe")) { Get-ChildItem $env:OUT; throw 'Online installer compilation failed.' }
           if ((Get-Item "$env:OUT\UAServer-Online.exe").Length -lt 100000) { throw 'Online installer EXE is unexpectedly small.' }
