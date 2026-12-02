@@ -12,38 +12,69 @@ else
 if DirExist(defaultDir) && (FileExist(defaultDir "\UAServer.exe") || DirExist(defaultDir "\bin"))
     defaultDir := A_MyDocuments "\UAServer-New"
 
-installGui := Gui("+AlwaysOnTop", "Встановлення UAServer Free")
+global installGui := Gui("+AlwaysOnTop", "Встановлення UAServer Free")
 installGui.SetFont("s10", "Segoe UI")
 installGui.AddText("w480", "Вкажіть папку для встановлення UAServer Free:")
-pathEdit := installGui.AddEdit("w380", defaultDir)
-browseBtn := installGui.AddButton("x+8 yp-1 w90", "Огляд...")
+global pathEdit := installGui.AddEdit("w380", defaultDir)
+global browseBtn := installGui.AddButton("x+8 yp-1 w90", "Огляд...")
 browseBtn.OnEvent("Click", BrowseFolder)
 installGui.AddText("xm y+14 w480 c666666", "Інсталятор завантажить повний пакет, розпакує його та перевірить компоненти.")
 installGui.AddText("xm y+8 w480 c666666", "Для встановлення потрібен інтернет. Існуючі папки та бази даних не перезаписуються.")
-installBtn := installGui.AddButton("xm y+18 w150 h32 Default", "Встановити")
-cancelBtn := installGui.AddButton("x+10 yp w110 h32", "Скасувати")
+
+global statusText := installGui.AddText("xm y+14 w480 Hidden", "Підготовка...")
+global progressBar := installGui.AddProgress("xm y+6 w480 h18 Range0-100 Hidden", 0)
+
+global installBtn := installGui.AddButton("xm y+16 w150 h32 Default", "Встановити")
+global cancelBtn := installGui.AddButton("x+10 yp w110 h32", "Скасувати")
 installBtn.OnEvent("Click", StartInstall)
-cancelBtn.OnEvent("Click", (*) => ExitApp())
-installGui.OnEvent("Close", (*) => ExitApp())
+cancelBtn.OnEvent("Click", CancelInstall)
+installGui.OnEvent("Close", CancelInstall)
 installGui.Show("AutoSize Center")
+
+global WorkerPID := 0
+global ActiveZipPath := ""
+global ActivePs1Path := ""
+global ActiveStatusPath := ""
+global ActiveTargetDir := ""
 
 BrowseFolder(*) {
     global pathEdit
     selected := DirSelect(pathEdit.Value, 1, "Оберіть папку для встановлення UAServer Free")
     if selected != ""
-        pathEdit.Value := selected
+        pathEdit.Value := RTrim(selected, "\/")
+}
+
+CancelInstall(*) {
+    global WorkerPID
+    SetTimer(PollInstallProgress, 0)
+    if WorkerPID && ProcessExist(WorkerPID) {
+        try ProcessClose(WorkerPID)
+    }
+    CleanupTempFiles()
+    ExitApp()
+}
+
+CleanupTempFiles() {
+    global ActiveZipPath, ActivePs1Path, ActiveStatusPath
+    for f in [ActiveZipPath, ActivePs1Path, ActiveStatusPath] {
+        if f != "" && FileExist(f) {
+            try FileDelete(f)
+        }
+    }
 }
 
 StartInstall(*) {
     global AppName, FullUrl, pathEdit, installGui
+    global statusText, progressBar, installBtn, browseBtn
+    global WorkerPID, ActiveZipPath, ActivePs1Path, ActiveStatusPath, ActiveTargetDir
 
-    target := Trim(pathEdit.Value)
+    target := RTrim(Trim(pathEdit.Value), "\/")
     if target = "" {
         MsgBox("Вкажіть папку для встановлення.", AppName, "Icon!")
         return
     }
     if !RegExMatch(target, "^[A-Za-z]:\\") {
-        MsgBox("Виберіть папку на локальному диску, наприклад D:\UAServer.", AppName, "Icon!")
+        MsgBox("Виберіть папку на локальному диску або флешці, наприклад D:\UAServer або E:\UAServer.", AppName, "Icon!")
         return
     }
 
@@ -54,52 +85,161 @@ StartInstall(*) {
         }
     }
 
-    try DirCreate(target)
+    try {
+        if !DirExist(target)
+            DirCreate(target)
+    } catch as err {
+        MsgBox("Не вдалося створити папку:`n" err.Message, AppName, "Iconx")
+        return
+    }
+
+    ActiveTargetDir := target
+    stamp := A_TickCount
+    ActiveZipPath := A_Temp "\UAServer-Full-" stamp ".zip"
+    ActivePs1Path := A_Temp "\UAServer-Install-" stamp ".ps1"
+    ActiveStatusPath := A_Temp "\UAServer-Status-" stamp ".txt"
+
+    pathEdit.Enabled := false
+    browseBtn.Enabled := false
+    installBtn.Enabled := false
+    statusText.Visible := true
+    progressBar.Visible := true
+    progressBar.Value := 2
+    statusText.Value := "Крок 1/3: Завантаження повного пакета з GitHub..."
+    installGui.Show("AutoSize")
+
+    psUrl := StrReplace(FullUrl, "'", "''")
+    psZip := StrReplace(ActiveZipPath, "'", "''")
+    psTarget := StrReplace(target, "'", "''")
+    psStatus := StrReplace(ActiveStatusPath, "'", "''")
+
+    ps := "$ErrorActionPreference = 'Stop'`r`n"
+        . "$ProgressPreference = 'SilentlyContinue'`r`n"
+        . "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12`r`n"
+        . "Add-Type -AssemblyName System.Net.Http`r`n"
+        . "Add-Type -AssemblyName System.IO.Compression.FileSystem`r`n"
+        . "$statusFile = '" psStatus "'`r`n"
+        . "function Set-Status([string]$text) { [System.IO.File]::WriteAllText($statusFile, $text, [System.Text.Encoding]::UTF8) }`r`n"
+        . "try {`r`n"
+        . "    Set-Status 'DOWNLOAD|0|Підключення до GitHub...'`r`n"
+        . "    $handler = New-Object System.Net.Http.HttpClientHandler`r`n"
+        . "    $handler.AllowAutoRedirect = $true`r`n"
+        . "    $client = New-Object System.Net.Http.HttpClient($handler)`r`n"
+        . "    $client.Timeout = [TimeSpan]::FromMinutes(30)`r`n"
+        . "    $client.DefaultRequestHeaders.UserAgent.ParseAdd('UAServer-Online-Installer/8.5.5')`r`n"
+        . "    $resp = $client.GetAsync('" psUrl "', [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()`r`n"
+        . "    $resp.EnsureSuccessStatusCode()`r`n"
+        . "    $total = $resp.Content.Headers.ContentLength`r`n"
+        . "    $stream = $resp.Content.ReadAsStreamAsync().GetAwaiter().GetResult()`r`n"
+        . "    $fs = [System.IO.File]::Create('" psZip "')`r`n"
+        . "    $buf = New-Object byte[] 262144`r`n"
+        . "    $readTotal = [int64]0`r`n"
+        . "    $lastReport = [int64]0`r`n"
+        . "    while (($read = $stream.Read($buf, 0, $buf.Length)) -gt 0) {`r`n"
+        . "        $fs.Write($buf, 0, $read)`r`n"
+        . "        $readTotal += $read`r`n"
+        . "        if (($readTotal - $lastReport) -ge 524288 -or ($total -and $readTotal -eq $total)) {`r`n"
+        . "            $lastReport = $readTotal`r`n"
+        . "            $mb = [math]::Round($readTotal / 1MB, 1)`r`n"
+        . "            if ($total -gt 0) {`r`n"
+        . "                $totMb = [math]::Round($total / 1MB, 1)`r`n"
+        . "                $pct = [math]::Min(75, [int](($readTotal * 75) / $total))`r`n"
+        . "                Set-Status ('DOWNLOAD|' + $pct + '|Крок 1/3: Завантажено ' + $mb + ' / ' + $totMb + ' МБ')`r`n"
+        . "            } else {`r`n"
+        . "                Set-Status ('DOWNLOAD|35|Крок 1/3: Завантажено ' + $mb + ' МБ')`r`n"
+        . "            }`r`n"
+        . "        }`r`n"
+        . "    }`r`n"
+        . "    $fs.Close(); $stream.Close(); $resp.Dispose(); $client.Dispose()`r`n"
+        . "    if (!(Test-Path -LiteralPath '" psZip "') -or (Get-Item -LiteralPath '" psZip "').Length -lt 1000000) { throw 'Архів не завантажився повністю.' }`r`n"
+        . "    Set-Status 'EXTRACT|80|Крок 2/3: Розпакування файлів (це швидше за стандартний ZIP)...'`r`n"
+        . "    [System.IO.Compression.ZipFile]::ExtractToDirectory('" psZip "', '" psTarget "')`r`n"
+        . "    Set-Status 'VERIFY|95|Крок 3/3: Перевірка PHP, MariaDB, Nginx та phpMyAdmin...'`r`n"
+        . "    $required = @('UAServer.exe','logo.ico','bin\mysql\bin\mysqld.exe','bin\nginx\nginx.exe','bin\php85\php-cgi.exe','bin\php74\php-cgi.exe','bin\phpmyadmin\index.php','start\index.html','app\cacert.pem')`r`n"
+        . "    foreach ($f in $required) { if (!(Test-Path -LiteralPath (Join-Path '" psTarget "' $f))) { throw ('Не знайдено файл: ' + $f) } }`r`n"
+        . "    Set-Status 'DONE|100|Встановлення завершено!'`r`n"
+        . "} catch {`r`n"
+        . "    Set-Status ('ERROR|0|' + $_.Exception.Message)`r`n"
+        . "    exit 1`r`n"
+        . "}`r`n"
+
+    FileAppend(ps, ActivePs1Path, "UTF-8")
+
+    WorkerPID := 0
+    Run('powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "' ActivePs1Path '"', , "Hide", &WorkerPID)
+    SetTimer(PollInstallProgress, 250)
+}
+
+PollInstallProgress(*) {
+    global WorkerPID, ActiveStatusPath, ActiveTargetDir, AppName
+    global statusText, progressBar, pathEdit, browseBtn, installBtn, installGui
+
+    if FileExist(ActiveStatusPath) {
+        try {
+            line := Trim(FileRead(ActiveStatusPath, "UTF-8"))
+            parts := StrSplit(line, "|", , 3)
+            if parts.Length >= 3 {
+                state := parts[1]
+                pct := IsInteger(parts[2]) ? Integer(parts[2]) : 0
+                msg := parts[3]
+
+                progressBar.Value := pct
+                statusText.Value := msg
+
+                if state = "DONE" {
+                    SetTimer(PollInstallProgress, 0)
+                    FinishInstallSuccess()
+                    return
+                } else if state = "ERROR" {
+                    SetTimer(PollInstallProgress, 0)
+                    FinishInstallError(msg)
+                    return
+                }
+            }
+        } catch {
+        }
+    }
+
+    if WorkerPID && !ProcessExist(WorkerPID) {
+        SetTimer(PollInstallProgress, 0)
+        FinishInstallError("Процес встановлення несподівано завершився. Перевірте інтернет та права доступу до папки.")
+    }
+}
+
+FinishInstallSuccess() {
+    global ActiveTargetDir, AppName, installGui
+
+    iconPath := ActiveTargetDir "\logo.ico"
+    if !FileExist(iconPath)
+        iconPath := ActiveTargetDir "\UAServer.exe"
+    try FileCreateShortcut(ActiveTargetDir "\UAServer.exe", A_Desktop "\UAServer.lnk", ActiveTargetDir, "", "Запуск UAServer Free", iconPath)
+
+    CleanupTempFiles()
     installGui.Hide()
 
-    zipPath := A_Temp "\UAServer-Full-" A_TickCount ".zip"
-    ps1Path := A_Temp "\UAServer-Install-" A_TickCount ".ps1"
+    answer := MsgBox(
+        "UAServer Free успішно встановлено!" Chr(10) Chr(10) "Папка: " ActiveTargetDir Chr(10) Chr(10) "Запустити сервер зараз?",
+        AppName,
+        "YesNo Iconi"
+    )
+    if answer = "Yes"
+        Run('"' ActiveTargetDir '\UAServer.exe"', ActiveTargetDir)
+    ExitApp()
+}
 
-    try {
-        TrayTip("UAServer Free", "Крок 1 із 3: завантаження повного пакета. Зачекайте...", 1)
-        Download(FullUrl, zipPath)
+FinishInstallError(reason) {
+    global AppName, pathEdit, browseBtn, installBtn, statusText, progressBar
 
-        if !FileExist(zipPath) || FileGetSize(zipPath) < 1000000
-            throw Error("Архів не завантажився повністю. Перевірте інтернет і повторіть спробу.")
+    CleanupTempFiles()
+    pathEdit.Enabled := true
+    browseBtn.Enabled := true
+    installBtn.Enabled := true
+    progressBar.Value := 0
+    statusText.Value := "Помилка встановлення."
 
-        TrayTip("UAServer Free", "Крок 2 із 3: розпакування файлів. Це може тривати кілька хвилин...", 1)
-
-        psZip := StrReplace(zipPath, "'", "''")
-        psTarget := StrReplace(target, "'", "''")
-        ps := "$ErrorActionPreference='Stop'; "
-            . "Expand-Archive -LiteralPath '" psZip "' -DestinationPath '" psTarget "' -Force; "
-            . "$required=@('UAServer.exe','logo.ico','bin\mysql\bin\mysqld.exe','bin\nginx\nginx.exe','bin\php85\php-cgi.exe','bin\php74\php-cgi.exe','bin\phpmyadmin\index.php','start\index.html'); "
-            . "foreach($f in $required){if(!(Test-Path -LiteralPath (Join-Path '" psTarget "' $f))){throw ('Не знайдено файл: '+$f)}}"
-        FileAppend(ps, ps1Path, "UTF-8")
-
-        TrayTip("UAServer Free", "Крок 3 із 3: перевірка PHP, MariaDB, Nginx та phpMyAdmin...", 1)
-        exitCode := RunWait('powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "' ps1Path '"', , "Hide")
-        if exitCode != 0
-            throw Error("Не вдалося розпакувати або перевірити всі компоненти. Код помилки: " exitCode)
-
-        iconPath := target "\logo.ico"
-        if !FileExist(iconPath)
-            iconPath := target "\UAServer.exe"
-        try FileCreateShortcut(target "\UAServer.exe", A_Desktop "\UAServer.lnk", target, "", "Запуск UAServer Free", iconPath)
-
-        TrayTip()
-        try FileDelete(zipPath)
-        try FileDelete(ps1Path)
-
-        answer := MsgBox("UAServer Free успішно встановлено!" Chr(10) Chr(10) "Папка: " target Chr(10) Chr(10) "Запустити сервер зараз?", AppName, "YesNo Iconi")
-        if answer = "Yes"
-            Run('"' target "\UAServer.exe" '"', target)
-        ExitApp()
-    } catch as err {
-        TrayTip()
-        try FileDelete(zipPath)
-        try FileDelete(ps1Path)
-        MsgBox("Встановлення не завершилося." Chr(10) Chr(10) "Причина: " err.Message Chr(10) Chr(10) "Неповні файли залишено в папці встановлення. Ваші інші папки інсталятор не видаляв.", AppName, "Iconx")
-        installGui.Show()
-    }
+    MsgBox(
+        "Встановлення не завершилося." Chr(10) Chr(10) "Причина: " reason Chr(10) Chr(10) "Перевірте інтернет-з'єднання та повторіть спробу в порожню папку.",
+        AppName,
+        "Iconx"
+    )
 }
