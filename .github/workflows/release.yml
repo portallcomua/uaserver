@@ -19,6 +19,7 @@ jobs:
   build:
     runs-on: windows-latest
     timeout-minutes: 45
+
     steps:
       - name: Get source
         uses: actions/checkout@v4
@@ -32,7 +33,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path $stage, $out | Out-Null
           "STAGE=$stage" >> $env:GITHUB_ENV
           "OUT=$out" >> $env:GITHUB_ENV
-          New-Item -ItemType Directory -Force -Path "$stage\bin\php85", "$stage\bin\php74", "$stage\bin\mysql", "$stage\bin\nginx", "$stage\bin\phpmyadmin", "$stage\www", "$stage\tmp\session", "$stage\logs" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$stage\bin\php85", "$stage\bin\php74", "$stage\bin\mysql", "$stage\bin\nginx\temp", "$stage\bin\phpmyadmin\tmp", "$stage\www", "$stage\tmp\session", "$stage\logs", "$stage\app" | Out-Null
 
       - name: Download official PHP packages
         shell: pwsh
@@ -49,7 +50,14 @@ jobs:
           & "$env:STAGE\bin\php85\php.exe" -v
           & "$env:STAGE\bin\php74\php.exe" -v
 
-      - name: Download and initialize official MariaDB ZIP
+      - name: Download Mozilla CA bundle (cacert.pem)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Invoke-WebRequest 'https://curl.se/ca/cacert.pem' -OutFile "$env:STAGE\app\cacert.pem"
+          if ((Get-Item "$env:STAGE\app\cacert.pem").Length -lt 100000) { throw 'cacert.pem download failed.' }
+
+      - name: Download official MariaDB ZIP
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -62,7 +70,7 @@ jobs:
           Copy-Item "$($root.FullName)\*" "$env:STAGE\bin\mysql" -Recurse -Force
           if (!(Test-Path "$env:STAGE\bin\mysql\bin\mysqld.exe")) { throw 'MariaDB server executable is missing.' }
           if (!(Test-Path "$env:STAGE\bin\mysql\bin\mariadb-install-db.exe")) { throw 'MariaDB first-run initializer is missing.' }
-          # The data directory is deliberately NOT initialized on the build runner.
+          # Data directory is intentionally NOT pre-initialized on the runner.
           # UAServer initializes it on the user's current drive at first launch.
 
       - name: Download official Nginx and phpMyAdmin
@@ -84,10 +92,12 @@ jobs:
           $pmaRoot = Get-ChildItem $pmaExtract -Directory | Select-Object -First 1
           if (!$pmaRoot) { throw 'phpMyAdmin archive structure was not recognized.' }
           Copy-Item "$($pmaRoot.FullName)\*" "$env:STAGE\bin\phpmyadmin" -Recurse -Force
+
           $pmaConfig = @(
             '<?php'
             'declare(strict_types=1);'
             '$cfg[''blowfish_secret''] = ''uaserver_secret_key_32_chars_long!!!'';'
+            '$cfg[''TempDir''] = ''./tmp/'';'
             '$i = 0;'
             '$i++;'
             '$cfg[''Servers''][$i][''auth_type''] = ''config'';'
@@ -95,6 +105,7 @@ jobs:
             '$cfg[''Servers''][$i][''password''] = '''';'
             '$cfg[''Servers''][$i][''AllowNoPassword''] = true;'
             '$cfg[''Servers''][$i][''host''] = ''127.0.0.1'';'
+            '$cfg[''Servers''][$i][''port''] = ''3306'';'
             '$cfg[''Servers''][$i][''compress''] = false;'
             '$cfg[''CookieSecure''] = false;'
             '$cfg[''DefaultLang''] = ''uk'';'
@@ -116,25 +127,25 @@ jobs:
           Expand-Archive $compilerZip $compilerRoot -Force
           $compiler = Get-ChildItem $compilerRoot -Filter 'Ahk2Exe.exe' -Recurse | Select-Object -First 1
           $base = Get-ChildItem $ahkRoot -Filter 'AutoHotkey64.exe' -Recurse | Select-Object -First 1
-          if (!$compiler -or !$base) { throw 'AutoHotkey compiler or v2 base runtime was not found in the official GitHub packages.' }
+          if (!$compiler -or !$base) { throw 'AutoHotkey compiler or v2 base runtime was not found.' }
 
           Copy-Item 'UAServer.ahk' "$env:STAGE\UAServer.ahk"
           Copy-Item 'logo.ico' "$env:STAGE\logo.ico"
-          Copy-Item 'app' "$env:STAGE\app" -Recurse -Force
+          Copy-Item 'app\*' "$env:STAGE\app" -Recurse -Force
           Copy-Item 'start' "$env:STAGE\start" -Recurse -Force
 
           & $compiler.FullName /in "$env:GITHUB_WORKSPACE\UAServer.ahk" /out "$env:STAGE\UAServer.exe" /icon "$env:GITHUB_WORKSPACE\logo.ico" /base $base.FullName /silent verbose
-          $deadline = (Get-Date).AddSeconds(10)
+          $deadline = (Get-Date).AddSeconds(15)
           while (!(Test-Path "$env:STAGE\UAServer.exe") -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
-          if (!(Test-Path "$env:STAGE\UAServer.exe")) { Get-ChildItem $env:STAGE; throw 'UAServer.exe compilation failed.' }
+          if (!(Test-Path "$env:STAGE\UAServer.exe")) { throw 'UAServer.exe compilation failed.' }
           if ((Get-Item "$env:STAGE\UAServer.exe").Length -lt 100000) { throw 'UAServer.exe is unexpectedly small.' }
 
-          $onlineCompilerPath = Join-Path $env:RUNNER_TEMP "Ahk2Exe-Online.exe"
+          $onlineCompilerPath = Join-Path $env:RUNNER_TEMP 'Ahk2Exe-Online.exe'
           Copy-Item $compiler.FullName $onlineCompilerPath -Force
           & $onlineCompilerPath /in "$env:GITHUB_WORKSPACE\installer\UAServer-Online.ahk" /out "$env:OUT\UAServer-Online.exe" /icon "$env:GITHUB_WORKSPACE\logo.ico" /base $base.FullName /silent verbose
           $deadline = (Get-Date).AddSeconds(30)
           while (!(Test-Path "$env:OUT\UAServer-Online.exe") -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
-          if (!(Test-Path "$env:OUT\UAServer-Online.exe")) { Get-ChildItem $env:OUT; throw 'Online installer compilation failed.' }
+          if (!(Test-Path "$env:OUT\UAServer-Online.exe")) { throw 'Online installer compilation failed.' }
           if ((Get-Item "$env:OUT\UAServer-Online.exe").Length -lt 100000) { throw 'Online installer EXE is unexpectedly small.' }
 
       - name: Package clean portable archives
@@ -142,21 +153,23 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           @'
-          UAServer Free 8.5.4
+          UAServer Free 8.5.5
           Portable local web server.
-          Start UAServer.exe. Put websites in the www folder.
+          Start UAServer.exe from any disk, folder or USB flash drive.
+          Put websites in the www folder.
           MariaDB initializes its system tables on first launch at the current location.
           PHP 8.5 and PHP 7.4, MariaDB, Nginx and phpMyAdmin are included.
           '@ | Set-Content "$env:STAGE\README.txt" -Encoding UTF8
+
           Compress-Archive -Path "$env:STAGE\*" -DestinationPath "$env:OUT\UAServer-Full.zip" -CompressionLevel Optimal
           Compress-Archive -Path "$env:OUT\UAServer-Online.exe" -DestinationPath "$env:OUT\UAServer-Online.zip" -CompressionLevel Optimal
           Get-Item "$env:OUT\UAServer-Full.zip", "$env:OUT\UAServer-Online.zip" | Select-Object Name, Length
 
-      - name: Publish test release
+      - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v8.5.4-portable-20261130
-          name: UAServer Free 8.5.4 — portable release
+          tag_name: v8.5.5-portable-${{ github.run_number }}
+          name: UAServer Free 8.5.5 — portable release
           target_commitish: main
           make_latest: true
           generate_release_notes: true
