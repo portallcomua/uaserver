@@ -5,8 +5,10 @@ Persistent()
 ; ============================================================
 ; UAServer Free 8.5.5
 ; Портативний локальний сервер (Nginx + PHP + MariaDB + phpMyAdmin)
-; Оптимізовано для швидкого запуску, стабільної роботи на флешці
-; та безпомилкового перенесення між ПК / дисками / папками
+; - Лівий клік (ЛКМ) і правий клік (ПКМ) у треї відкривають меню
+; - Миттєвий паралельний запуск без затримок
+; - Повна портативність (флешка, будь-яка літера диска, кирилиця)
+; - Розумна синхронізація між локальними серверами (USB <-> ПК)
 ; ============================================================
 
 global AppName := "UAServer Free"
@@ -16,7 +18,7 @@ global BaseDir := RTrim(A_ScriptDir, "\/")
 global DefaultHttpPort := 80
 global DefaultPhpPort := 9000
 global DefaultMysqlPort := 3306
-global PhpWorkerCount := 4
+global PhpWorkerCount := 2
 
 global CurPort := DefaultHttpPort
 global PhpPort := DefaultPhpPort
@@ -54,6 +56,7 @@ global NginxConf := NginxDir "\conf\nginx.conf"
 global PhpIni := PhpDir "\php.ini"
 global MysqlIni := MysqlDir "\my.ini"
 global MysqlPidFile := LogsDir "\mysqld.pid"
+global SyncTriggerFile := TmpDir "\sync.trigger"
 
 global NginxPID := 0
 global PhpWorkers := []
@@ -62,6 +65,9 @@ global ServerStarted := false
 global IsStopping := false
 global IsExiting := false
 global LanguageGuiRef := 0
+global SyncGuiRef := 0
+global SyncQueue := []
+global SyncIsRunning := false
 
 ; ============================================================
 ; ПЕРЕКЛАД І ПОЧАТКОВА МОВА (ДО ПЕРЕВІРКИ МЮТЕКСУ)
@@ -95,7 +101,6 @@ DetectInitialLanguage() {
 
 DetectInitialLanguage()
 
-; Захист від одночасного запуску копій з різних дисків/папок.
 global UAServerInstanceMutex := DllCall(
     "CreateMutexW",
     "ptr", 0,
@@ -106,8 +111,8 @@ global UAServerInstanceMutex := DllCall(
 if DllCall("GetLastError", "uint") = 183 {
     MsgBox(
         L(
-            "UAServer Free вже запущений. Знайдіть його значок біля годинника Windows.",
-            "UAServer Free is already running. Check its icon in the Windows system tray."
+            "UAServer Free вже запущений. Натисніть ЛКМ або ПКМ по значку біля годинника Windows.",
+            "UAServer Free is already running. Click its icon in the Windows system tray."
         ),
         "UAServer Free",
         "Iconi"
@@ -115,10 +120,18 @@ if DllCall("GetLastError", "uint") = 183 {
     ExitApp()
 }
 
-; Гарантоване штатне завершення при виході або вимкненні Windows
-OnExit(OnAppExit)
+; Меню трею відкривається як лівим (ЛКМ), так і правим (ПКМ) кліком
+OnMessage(0x0404, TrayIconNotify)
 OnMessage(0x0011, OnQueryEndSession)
 OnMessage(0x0016, OnEndSession)
+OnExit(OnAppExit)
+
+TrayIconNotify(wParam, lParam, msg, hwnd) {
+    if lParam = 0x0202 { ; WM_LBUTTONUP (ЛКМ)
+        A_TrayMenu.Show()
+        return 1
+    }
+}
 
 ; ============================================================
 ; ДОПОМІЖНІ ФУНКЦІЇ ШЛЯХІВ (ПОВНА ПОРТАТИВНІСТЬ)
@@ -159,8 +172,6 @@ NormalizeComparePath(path) {
     return StrLower(cleaned)
 }
 
-; Повертає шлях з прямими слешами. Якщо шлях містить кирилицю/не-ASCII,
-; намагається взяти короткий 8.3 ASCII-шлях (для сумісності на NTFS/FAT32).
 PortableIniPath(path) {
     if HasNonAscii(path) {
         shortPath := GetShortPath(path)
@@ -183,7 +194,7 @@ WriteTextFile(path, content) {
 }
 
 ; ============================================================
-; МЕРЕЖЕВІ ПОРТИ (WINSOCK2, БЕЗ ЗОВНІШНІХ УТИЛІТ)
+; МЕРЕЖЕВІ ПОРТИ (WINSOCK2, < 1 МС)
 ; ============================================================
 
 IsTcpPortFree(port) {
@@ -194,7 +205,6 @@ IsTcpPortFree(port) {
     isFree := true
 
     try {
-        ; Перевіряємо IPv4 (0.0.0.0) з SO_EXCLUSIVEADDRUSE
         sock4 := DllCall("ws2_32\socket", "int", 2, "int", 1, "int", 6, "ptr")
         if sock4 != -1 {
             opt := Buffer(4, 0)
@@ -213,7 +223,6 @@ IsTcpPortFree(port) {
             DllCall("ws2_32\closesocket", "ptr", sock4)
         }
 
-        ; Додатково перевіряємо IPv6 (::), якщо стек IPv6 активний
         if isFree {
             sock6 := DllCall("ws2_32\socket", "int", 23, "int", 1, "int", 6, "ptr")
             if sock6 != -1 {
@@ -417,7 +426,7 @@ UpdatePaths() {
     global WwwDir, TmpDir, LogsDir, HomeDir, CaCertFile
     global StartDir, StartPage, StartCache
     global NginxExe, PhpExe, MysqlExe, MysqlAdminExe, MysqlClientExe
-    global NginxConf, PhpIni, MysqlIni, MysqlPidFile
+    global NginxConf, PhpIni, MysqlIni, MysqlPidFile, SyncTriggerFile
 
     NginxDir := BaseDir "\bin\nginx"
 
@@ -457,6 +466,7 @@ UpdatePaths() {
     PhpIni := PhpDir "\php.ini"
     MysqlIni := MysqlDir "\my.ini"
     MysqlPidFile := LogsDir "\mysqld.pid"
+    SyncTriggerFile := TmpDir "\sync.trigger"
 }
 
 CreateDirs() {
@@ -471,6 +481,9 @@ CreateDirs() {
         HomeDir,
         NginxDir "\logs",
         NginxDir "\temp",
+        NginxDir "\temp\client_body_temp",
+        NginxDir "\temp\fastcgi_temp",
+        NginxDir "\temp\proxy_temp",
         PhpMyAdminDir "\tmp",
         StartDir
     ]
@@ -582,8 +595,6 @@ WritePhpConfig() {
     return true
 }
 
-; Оновлює портативні шляхи та сумісність у наявному php.ini,
-; зберігаючи інші налаштування користувача.
 RefreshPortablePhpConfig() {
     global PhpIni, PhpDir, TmpDir, LogsDir, CaCertFile, CurPHP, MysqlPort
 
@@ -714,7 +725,7 @@ OpenPhpIni(*) {
 }
 
 ; ============================================================
-; MYSQL / MARIADB CONFIG (БЕЗПЕЧНА ПОРТАТИВНІСТЬ + ШВИДКІСТЬ)
+; MYSQL / MARIADB CONFIG (ПОРТАТИВНІСТЬ + ШВИДКИЙ ЗАПУСК)
 ; ============================================================
 
 WriteMysqlConfig() {
@@ -727,8 +738,6 @@ WriteMysqlConfig() {
     logPath := PortableIniPath(LogsDir "\mysql_error.log")
     pidPath := PortableIniPath(MysqlPidFile)
 
-    ; Якщо шлях містить кирилицю і на носії (напр. exFAT) вимкнені 8.3 імена,
-    ; використовуємо відносні шляхи від MysqlDir (WorkingDir) та datadir.
     if HasNonAscii(basePath) || HasNonAscii(dataPath) || HasNonAscii(tempPath) || HasNonAscii(logPath) {
         basePath := "."
         dataPath := "data"
@@ -762,7 +771,7 @@ WriteMysqlConfig() {
         . "table_open_cache=400`n"
         . "thread_cache_size=16`n"
         . "default_storage_engine=InnoDB`n"
-        . "innodb_buffer_pool_size=256M`n"
+        . "innodb_buffer_pool_size=128M`n"
         . "innodb_log_buffer_size=16M`n"
         . "innodb_flush_log_at_trx_commit=2`n"
         . "innodb_lock_wait_timeout=50`n"
@@ -777,7 +786,7 @@ WriteMysqlConfig() {
 }
 
 ; ============================================================
-; PHPMYADMIN CONFIG (СИНХРОНІЗАЦІЯ З ПОРТОМ MARIADB)
+; PHPMYADMIN CONFIG
 ; ============================================================
 
 EnsurePhpMyAdminConfig() {
@@ -806,8 +815,6 @@ EnsurePhpMyAdminConfig() {
         . "$cfg['CookieSecure'] = false;`n"
         . "$cfg['DefaultLang'] = 'uk';`n"
 
-    ; Якщо файл уже є і користувач змінив пароль/налаштування вручну,
-    ; оновлюємо лише host/port/TempDir, не затираючи інші правки.
     if FileExist(configPath) {
         try {
             existing := FileRead(configPath, "UTF-8")
@@ -831,28 +838,46 @@ EnsurePhpMyAdminConfig() {
 }
 
 ; ============================================================
-; NGINX CONFIG (ВІДНОСНІ ШЛЯХИ + WORKER POOL + GZIP + CLEAN URL)
+; NGINX CONFIG (ПЕРЕВІРЕНІ ШЛЯХИ + WORKER POOL + ШВИДКІСТЬ)
 ; ============================================================
 
+UseRelativeNginxPaths() {
+    global NginxDir, WwwDir, LogsDir, PhpMyAdminDir
+    return HasNonAscii(PortableIniPath(NginxDir))
+        || HasNonAscii(PortableIniPath(WwwDir))
+        || HasNonAscii(PortableIniPath(LogsDir))
+        || HasNonAscii(PortableIniPath(PhpMyAdminDir))
+}
+
 WriteNginxConfig() {
-    global NginxDir, NginxConf, CurPort, PhpWorkers
+    global NginxDir, WwwDir, LogsDir, PhpMyAdminDir
+    global NginxConf, CurPort, PhpWorkers
+
+    useRel := UseRelativeNginxPaths()
+
+    logsPath := useRel ? "../../logs" : PortableIniPath(LogsDir)
+    mimePath := useRel ? "conf/mime.types" : PortableIniPath(NginxDir "\conf\mime.types")
+    fastcgiPath := useRel ? "conf/fastcgi_params" : PortableIniPath(NginxDir "\conf\fastcgi_params")
+    rootPath := useRel ? "../../www" : PortableIniPath(WwwDir)
+    pmaPath := useRel ? "../phpmyadmin" : PortableIniPath(PhpMyAdminDir)
+    pidPath := useRel ? "logs/nginx.pid" : PortableIniPath(NginxDir "\logs\nginx.pid")
 
     upstreamServers := ""
     for worker in PhpWorkers
         upstreamServers .= "        server 127.0.0.1:" worker.port " max_fails=0;`n"
 
-    ; Усі шляхи в nginx.conf відносні від WorkingDir = NginxDir (-p .),
-    ; тому Nginx працює навіть у папках з кирилицею, пробілами та на будь-якій літері диска.
+    q := Chr(34)
+
     conf := "worker_processes 1;`n"
-        . "pid logs/nginx.pid;`n"
-        . "error_log ../../logs/nginx_error.log warn;`n"
+        . "pid " q pidPath q ";`n"
+        . "error_log " q logsPath "/nginx_error.log" q " warn;`n"
         . "`n"
         . "events {`n"
         . "    worker_connections 1024;`n"
         . "}`n"
         . "`n"
         . "http {`n"
-        . "    include conf/mime.types;`n"
+        . "    include " q mimePath q ";`n"
         . "    default_type application/octet-stream;`n"
         . "    charset utf-8;`n"
         . "    sendfile on;`n"
@@ -860,6 +885,7 @@ WriteNginxConfig() {
         . "    tcp_nodelay on;`n"
         . "    keepalive_timeout 30;`n"
         . "    client_max_body_size 1024M;`n"
+        . "    client_body_buffer_size 16M;`n"
         . "    client_body_timeout 1800;`n"
         . "    send_timeout 1800;`n"
         . "    access_log off;`n"
@@ -877,7 +903,7 @@ WriteNginxConfig() {
         . "    server {`n"
         . "        listen " CurPort ";`n"
         . "        server_name localhost 127.0.0.1;`n"
-        . "        root ../../www;`n"
+        . "        root " q rootPath q ";`n"
         . "        index index.php index.html index.htm;`n"
         . "        autoindex on;`n"
         . "`n"
@@ -890,29 +916,32 @@ WriteNginxConfig() {
         . "        }`n"
         . "`n"
         . "        location /phpmyadmin/ {`n"
-        . "            alias ../phpmyadmin/;`n"
+        . "            alias " q pmaPath "/" q ";`n"
         . "            index index.php;`n"
         . "        }`n"
         . "`n"
         . "        location ~* ^/phpmyadmin/(.+\.php)$ {`n"
-        . "            alias ../phpmyadmin/$1;`n"
-        . "            if (!-f $request_filename) { return 404; }`n"
+        . "            alias " q pmaPath "/$1" q ";`n"
         . "            fastcgi_pass php_upstream;`n"
         . "            fastcgi_index index.php;`n"
-        . "            include conf/fastcgi_params;`n"
+        . "            include " q fastcgiPath q ";`n"
         . "            fastcgi_param SCRIPT_FILENAME $request_filename;`n"
         . "            fastcgi_read_timeout 1800;`n"
+        . "            fastcgi_buffers 32 32k;`n"
+        . "            fastcgi_buffer_size 64k;`n"
+        . "            fastcgi_busy_buffers_size 128k;`n"
         . "        }`n"
         . "`n"
         . "        location ~ \.php$ {`n"
         . "            try_files $uri =404;`n"
         . "            fastcgi_pass php_upstream;`n"
         . "            fastcgi_index index.php;`n"
-        . "            include conf/fastcgi_params;`n"
+        . "            include " q fastcgiPath q ";`n"
         . "            fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;`n"
         . "            fastcgi_read_timeout 1800;`n"
-        . "            fastcgi_buffers 16 16k;`n"
-        . "            fastcgi_buffer_size 32k;`n"
+        . "            fastcgi_buffers 32 32k;`n"
+        . "            fastcgi_buffer_size 64k;`n"
+        . "            fastcgi_busy_buffers_size 128k;`n"
         . "        }`n"
         . "`n"
         . "        location / {`n"
@@ -931,6 +960,17 @@ WriteNginxConfig() {
         . "}`n"
 
     WriteTextFile(NginxConf, conf)
+}
+
+GetNginxCliArgs() {
+    global NginxDir, NginxConf
+
+    if UseRelativeNginxPaths()
+        return '-c conf/nginx.conf'
+
+    prefix := PortableIniPath(NginxDir) "/"
+    confPath := PortableIniPath(NginxConf)
+    return '-p "' prefix '" -c "' confPath '"'
 }
 
 ; ============================================================
@@ -976,14 +1016,10 @@ EnsureMysqlData() {
         )
     }
 
-    ; Використовуємо відносний --datadir=data з WorkingDir = MysqlDir,
-    ; що працює незалежно від літери диска, пробілів або кирилиці в шляху.
     command := '"' installerExe '" --datadir=data --port=' MysqlPort ' --silent'
     result := RunWait(command, MysqlDir, "Hide")
 
     if result != 0 || !DirExist(systemTables) {
-        ; Якщо ініціалізація порожньої папки зірвалася на півдорозі,
-        ; прибираємо часткові файли, щоб наступний запуск не заблокувався.
         try {
             loop files dataDir "\*", "FD" {
                 if InStr(A_LoopFileAttrib, "D")
@@ -1001,8 +1037,6 @@ EnsureMysqlData() {
         )
     }
 
-    ; mariadb-install-db може створити окремий data\my.ini зі старим шляхом —
-    ; прибираємо його, щоб завжди діяв портативний bin\mysql\my.ini.
     if FileExist(dataDir "\my.ini")
         try FileDelete(dataDir "\my.ini")
 
@@ -1036,7 +1070,7 @@ ReadLastLogLine(logPath) {
         idx := lines.Length
         while idx >= 1 {
             line := Trim(lines[idx])
-            if line != "" && InStr(line, "[ERROR]")
+            if line != "" && (InStr(line, "[ERROR]") || InStr(line, "[emerg]"))
                 return line
             idx--
         }
@@ -1053,7 +1087,7 @@ ReadLastLogLine(logPath) {
 }
 
 CleanupStaleTempFiles() {
-    global TmpDir, MysqlPidFile
+    global TmpDir, MysqlPidFile, SyncTriggerFile
 
     try {
         loop files TmpDir "\ib*.tmp"
@@ -1063,6 +1097,8 @@ CleanupStaleTempFiles() {
 
     if FileExist(MysqlPidFile)
         try FileDelete(MysqlPidFile)
+    if FileExist(SyncTriggerFile)
+        try FileDelete(SyncTriggerFile)
 }
 
 ; ============================================================
@@ -1131,41 +1167,35 @@ FindLocalMysqlPID() {
 }
 
 ; ============================================================
-; MYSQL: ПЕРЕВІРКА ГОТОВНОСТІ БАЗИ
+; MYSQL: ШВИДКА ПЕРЕВІРКА ГОТОВНОСТІ
 ; ============================================================
 
-MysqlIsReady() {
-    global MysqlClientExe, MysqlPort
+WaitForMysqlReady(timeoutMs := 25000, expectedPid := 0) {
+    global MysqlPort, MysqlClientExe
 
-    if IsTcpPortFree(MysqlPort)
-        return false
-
-    if !FileExist(MysqlClientExe)
-        return false
-
-    command := '"' MysqlClientExe '" --no-defaults --protocol=tcp --connect-timeout=3'
-        . ' -u root -h 127.0.0.1 -P ' MysqlPort
-        . ' -N -s -e "SELECT 1"'
-
-    try {
-        result := RunWait(command, A_ScriptDir, "Hide")
-        return result = 0
-    } catch {
-        return false
-    }
-}
-
-WaitForMysqlReady(timeoutMs := 30000, expectedPid := 0) {
     startedAt := A_TickCount
 
+    ; Чекаємо, доки MariaDB відкриє TCP-сокет (перевірка без запуску процесів < 0.1 мс)
     while (A_TickCount - startedAt) < timeoutMs {
         if expectedPid && !ProcessExist(expectedPid)
             return false
 
-        if MysqlIsReady()
-            return true
+        if !IsTcpPortFree(MysqlPort) {
+            ; Коли сокет відкрився, виконуємо єдину швидку перевірку SQL-клієнтом (якщо він є)
+            if !FileExist(MysqlClientExe)
+                return true
 
-        Sleep(250)
+            command := '"' MysqlClientExe '" --no-defaults --protocol=tcp --connect-timeout=2'
+                . ' -u root -h 127.0.0.1 -P ' MysqlPort
+                . ' -N -s -e "SELECT 1"'
+            try {
+                if RunWait(command, A_ScriptDir, "Hide") = 0
+                    return true
+            } catch {
+            }
+        }
+
+        Sleep(60)
     }
 
     return false
@@ -1306,8 +1336,8 @@ DownloadServerContent() {
 }
 
 RefreshRemoteContentBg(*) {
-    oldCache := ""
     global StartCache
+    oldCache := ""
 
     if FileExist(StartCache) {
         try oldCache := FileRead(StartCache, "UTF-8")
@@ -1319,13 +1349,27 @@ RefreshRemoteContentBg(*) {
 }
 
 ; ============================================================
-; СТАРТОВА СТОРІНКА (МИТТЄВЕ ФОРМУВАННЯ БЕЗ БЛОКУВАННЯ МЕРЕЖЕЮ)
+; СТАРТОВА СТОРІНКА + ТРИГЕР СИНХРОНІЗАЦІЇ З БРАУЗЕРА
 ; ============================================================
+
+EnsureHomeSyncBridge() {
+    global HomeDir
+
+    syncPhp := "<?php`n"
+        . "header('Content-Type: application/json; charset=utf-8');`n"
+        . "$trigger = dirname(__DIR__, 2) . '/tmp/sync.trigger';`n"
+        . "@file_put_contents($trigger, (string)time());`n"
+        . "echo json_encode(['ok' => true]);`n"
+
+    WriteTextFile(HomeDir "\sync-trigger.php", syncPhp)
+}
 
 BuildStartPage(fetchRemote := false) {
     global HomeDir, Language, AppVersion
     global CurPHP, ServerStarted, CurPort, MysqlPort
     global StartDir, StartCache
+
+    EnsureHomeSyncBridge()
 
     pagePath := HomeDir "\index.html"
     remoteContent := ""
@@ -1404,6 +1448,9 @@ BuildStartPage(fetchRemote := false) {
         ? L("СЕРВЕР ЗАПУЩЕНО", "SERVER RUNNING")
         : L("СЕРВЕР ЗУПИНЕНО", "SERVER STOPPED")
 
+    syncBtnLabel := L("🔁 Синхронізувати сервери", "🔁 Sync servers")
+    syncNotice := L("Вікно синхронізації відкрито на робочому столі.", "Sync window opened on your desktop.")
+
     html := "<!DOCTYPE html>`n"
         . "<html lang='" Language "'>`n"
         . "<head>`n"
@@ -1445,9 +1492,12 @@ BuildStartPage(fetchRemote := false) {
         . ".content p{margin:10px 0}`n"
         . ".content table{max-width:100%;border-collapse:collapse}`n"
         . ".content td,.content th{padding:8px;border:1px solid #e2e8f0}`n"
-        . ".quick{display:flex;gap:10px;flex-wrap:wrap;margin-top:19px}`n"
-        . ".quick a{display:inline-block;padding:11px 16px;background:#1769aa;color:#fff;border-radius:8px;text-decoration:none;font-size:13px;font-weight:600}`n"
-        . ".quick a:hover{background:#105486}`n"
+        . ".quick{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:19px}`n"
+        . ".quick a,.quick button{display:inline-block;padding:11px 16px;background:#1769aa;color:#fff;border:none;border-radius:8px;text-decoration:none;font-size:13px;font-weight:600;cursor:pointer;font-family:inherit}`n"
+        . ".quick a:hover,.quick button:hover{background:#105486}`n"
+        . ".quick .sync-btn{background:#156d53}`n"
+        . ".quick .sync-btn:hover{background:#0f543f}`n"
+        . ".sync-msg{font-size:13px;color:#156d53;font-weight:600}`n"
         . "footer{text-align:center;color:#8492a5;font-size:12px;padding:28px 15px}`n"
         . "@media(max-width:700px){h1{font-size:24px}.grid{grid-template-columns:1fr}.sites{grid-template-columns:1fr}.top{padding:24px 18px}.content{padding:15px}}`n"
         . "</style>`n"
@@ -1474,6 +1524,8 @@ BuildStartPage(fetchRemote := false) {
         . "<div class='quick'>`n"
         . "<a href='/phpmyadmin/'>🗄 phpMyAdmin</a>`n"
         . "<a href='http://localhost" portSuffix "/'>⌂ " L("Головна", "Home") "</a>`n"
+        . "<button type='button' class='sync-btn' onclick='openSync()'>" syncBtnLabel "</button>`n"
+        . "<span id='sync-msg' class='sync-msg'></span>`n"
         . "</div>`n"
         . "<section class='section'><h2 class='section-title'>" sitesTitle "</h2>`n"
         . "<div class='sites'>" siteHtml "</div></section>`n"
@@ -1481,6 +1533,7 @@ BuildStartPage(fetchRemote := false) {
         . "<div class='content'>" remoteContent "</div></section>`n"
         . "</main>`n"
         . "<footer>UAServer Free " AppVersion " · " L("Портативний локальний сервер", "Portable local server") "</footer>`n"
+        . "<script>function openSync(){fetch('/_uaserver-home/sync-trigger.php',{method:'POST'}).then(()=>{document.getElementById('sync-msg').textContent='" syncNotice "';}).catch(()=>{});}</script>`n"
         . "</body></html>"
 
     WriteTextFile(pagePath, html)
@@ -1554,7 +1607,361 @@ CreateDesktopShortcut(force := false) {
 }
 
 ; ============================================================
-; КЕРУВАННЯ PHP-CGI WORKERS (ШВИДКІСТЬ + ЗАХИСТ ВІД 502)
+; СИНХРОНІЗАЦІЯ МІЖ ЛОКАЛЬНИМИ СЕРВЕРАМИ (ФЛЕШКА <-> ПК)
+; ============================================================
+
+ShowSyncWindow(*) {
+    global SyncGuiRef, BaseDir, SyncQueue, SyncIsRunning
+
+    if IsObject(SyncGuiRef) {
+        try {
+            SyncGuiRef.Show()
+            WinActivate(SyncGuiRef.Hwnd)
+            return
+        } catch {
+            SyncGuiRef := 0
+        }
+    }
+
+    savedTarget := IniRead(BaseDir "\settings.ini", "Sync", "TargetDir", "")
+    if savedTarget = "" && DirExist("D:\UAServer") && NormalizeComparePath("D:\UAServer") != NormalizeComparePath(BaseDir)
+        savedTarget := "D:\UAServer"
+
+    syncGui := Gui("+Resize +MinSize660x480", L("Синхронізація UAServer", "UAServer Sync"))
+    SyncGuiRef := syncGui
+    syncGui.SetFont("s10", "Segoe UI")
+
+    syncGui.AddText("w640", L("Поточний сервер: ", "Current server: ") . BaseDir)
+    syncGui.AddText("xm y+10 w640", L("Шлях до другого сервера (наприклад D:\UAServer):", "Path to second server (e.g. D:\UAServer):"))
+
+    targetEdit := syncGui.AddEdit("xm y+4 w530", savedTarget)
+    browseBtn := syncGui.AddButton("x+8 yp-1 w100", L("Огляд...", "Browse..."))
+
+    dirGroupText := syncGui.AddText("xm y+12 w640", L("Напрямок:", "Direction:"))
+    dirPush := syncGui.AddRadio("xm y+4 Checked", L("Поточний сервер  →  Другий сервер (перенести зміни на ПК)", "Current server  →  Second server"))
+    dirPull := syncGui.AddRadio("xm y+4", L("Другий сервер  →  Поточний сервер (забрати зміни сюди)", "Second server  →  Current server"))
+
+    chkWww := syncGui.AddCheckbox("xm y+12 Checked", L("Сайти (www — лише нові та змінені файли)", "Websites (www — new and modified files only)"))
+    chkDb := syncGui.AddCheckbox("xm y+4 Checked", L("Бази даних (bin\mysql\data — із безпечною зупинкою MariaDB)", "Databases (bin\mysql\data — with safe MariaDB stop)"))
+
+    analyzeBtn := syncGui.AddButton("xm y+14 w160 h32", L("🔍 Аналізувати", "🔍 Analyze"))
+    syncBtn := syncGui.AddButton("x+10 yp w180 h32 Disabled", L("▶ Синхронізувати", "▶ Synchronize"))
+    closeBtn := syncGui.AddButton("x+10 yp w110 h32", L("Закрити", "Close"))
+
+    statusLbl := syncGui.AddText("xm y+12 w640", L("Вкажіть папку другого сервера та натисніть «Аналізувати».", "Select the target server folder and click Analyze."))
+    progBar := syncGui.AddProgress("xm y+6 w640 h16 Range0-100", 0)
+
+    lv := syncGui.AddListView("xm y+10 w640 r11 Grid", [
+        L("Стан", "Status"),
+        L("Розділ", "Area"),
+        L("Файл", "File"),
+        L("Розмір", "Size")
+    ])
+    lv.ModifyCol(1, 95)
+    lv.ModifyCol(2, 85)
+    lv.ModifyCol(3, 355)
+    lv.ModifyCol(4, 90)
+
+    browseBtn.OnEvent("Click", (*) => BrowseSyncTarget(targetEdit))
+    analyzeBtn.OnEvent("Click", (*) => RunSyncAnalyze(targetEdit, dirPush, chkWww, chkDb, lv, statusLbl, syncBtn, progBar))
+    syncBtn.OnEvent("Click", (*) => RunSyncExecute(targetEdit, dirPush, chkWww, chkDb, lv, statusLbl, syncBtn, analyzeBtn, progBar))
+    closeBtn.OnEvent("Click", (*) => CloseSyncWindow())
+    syncGui.OnEvent("Close", (*) => CloseSyncWindow())
+
+    syncGui.Show("AutoSize Center")
+}
+
+CloseSyncWindow() {
+    global SyncGuiRef, SyncIsRunning
+    if SyncIsRunning
+        return
+    if IsObject(SyncGuiRef) {
+        try SyncGuiRef.Destroy()
+        SyncGuiRef := 0
+    }
+}
+
+BrowseSyncTarget(targetEdit) {
+    selected := DirSelect(targetEdit.Value, 1, L("Оберіть кореневу папку другого UAServer", "Select root folder of second UAServer"))
+    if selected != ""
+        targetEdit.Value := RTrim(selected, "\/")
+}
+
+FormatBytesHuman(bytes) {
+    if bytes < 1024
+        return bytes " B"
+    if bytes < 1048576
+        return Round(bytes / 1024, 1) " KB"
+    return Round(bytes / 1048576, 2) " MB"
+}
+
+ShouldSyncFile(srcFile, dstFile) {
+    if !FileExist(dstFile)
+        return "new"
+
+    srcSize := FileGetSize(srcFile)
+    dstSize := FileGetSize(dstFile)
+    if srcSize != dstSize
+        return "changed"
+
+    srcTime := FileGetTime(srcFile, "M")
+    dstTime := FileGetTime(dstFile, "M")
+    ; Допуск 2 секунди враховує округлення часу на FAT32 / exFAT флешках
+    if DateDiff(srcTime, dstTime, "Seconds") > 2
+        return "changed"
+
+    return ""
+}
+
+ValidateSyncFolders(targetDir, pushMode) {
+    global BaseDir
+
+    other := RTrim(Trim(targetDir), "\/")
+    if other = "" {
+        MsgBox(L("Вкажіть папку другого сервера.", "Please specify the second server folder."), "UAServer", "Icon!")
+        return false
+    }
+    if NormalizeComparePath(other) = NormalizeComparePath(BaseDir) {
+        MsgBox(L("Неможливо синхронізувати сервер сам із собою.", "Cannot sync a server with itself."), "UAServer", "Icon!")
+        return false
+    }
+    if !DirExist(other) {
+        MsgBox(L("Папка другого сервера не існує:`n", "Target folder does not exist:`n") . other, "UAServer", "Iconx")
+        return false
+    }
+    if !FileExist(other "\UAServer.exe") && !DirExist(other "\bin") && !DirExist(other "\www") {
+        ans := MsgBox(
+            L(
+                "У вибраній папці не знайдено UAServer.exe або bin\:`n" other "`n`nПродовжити аналіз?",
+                "UAServer.exe or bin\ not found in:`n" other "`n`nContinue anyway?"
+            ),
+            "UAServer",
+            "YesNo Icon!"
+        )
+        if ans != "Yes"
+            return false
+    }
+
+    IniWrite(other, BaseDir "\settings.ini", "Sync", "TargetDir")
+    return {
+        src: pushMode ? BaseDir : other,
+        dst: pushMode ? other : BaseDir
+    }
+}
+
+ScanFolderDiff(srcRoot, dstRoot, areaLabel, skipRootFolders, skipFileExts, queue, &skippedCount) {
+    if !DirExist(srcRoot)
+        return
+
+    srcRootLen := StrLen(srcRoot)
+
+    loop files srcRoot "\*", "FR" {
+        fullPath := A_LoopFileFullPath
+        relPath := SubStr(fullPath, srcRootLen + 2)
+
+        topSegment := relPath
+        slashPos := InStr(relPath, "\")
+        if slashPos
+            topSegment := SubStr(relPath, 1, slashPos - 1)
+
+        if skipRootFolders.Has(StrLower(topSegment))
+            continue
+
+        SplitPath(fullPath, &fileName, , &ext)
+        if skipFileExts.Has(StrLower(ext)) || StrLower(fileName) = "my.ini"
+            continue
+
+        dstPath := dstRoot "\" relPath
+        state := ShouldSyncFile(fullPath, dstPath)
+        if state != "" {
+            queue.Push({
+                state: state,
+                area: areaLabel,
+                rel: relPath,
+                src: fullPath,
+                dst: dstPath,
+                size: A_LoopFileSize
+            })
+        } else {
+            skippedCount++
+        }
+    }
+}
+
+RunSyncAnalyze(targetEdit, dirPush, chkWww, chkDb, lv, statusLbl, syncBtn, progBar) {
+    global SyncQueue, SyncIsRunning
+
+    if SyncIsRunning
+        return
+
+    dirs := ValidateSyncFolders(targetEdit.Value, dirPush.Value)
+    if !IsObject(dirs)
+        return
+
+    if !chkWww.Value && !chkDb.Value {
+        MsgBox(L("Оберіть хоча б один розділ для синхронізації (www або бази даних).", "Select at least one area to sync."), "UAServer", "Icon!")
+        return
+    }
+
+    SyncQueue := []
+    skippedCount := 0
+    lv.Delete()
+    syncBtn.Enabled := false
+    progBar.Value := 15
+    statusLbl.Value := L("Аналіз файлів...", "Analyzing files...")
+
+    skipWww := Map("_uaserver-home", true, "tmp", true)
+    skipWwwExt := Map()
+
+    if chkWww.Value
+        ScanFolderDiff(dirs.src "\www", dirs.dst "\www", "www", skipWww, skipWwwExt, SyncQueue, &skippedCount)
+
+    progBar.Value := 55
+
+    skipDb := Map()
+    skipDbExt := Map("pid", true, "err", true, "tmp", true)
+    if chkDb.Value
+        ScanFolderDiff(dirs.src "\bin\mysql\data", dirs.dst "\bin\mysql\data", "MariaDB", skipDb, skipDbExt, SyncQueue, &skippedCount)
+
+    progBar.Value := 90
+
+    newCnt := 0
+    chgCnt := 0
+    totalBytes := 0
+    previewLimit := 500
+
+    for idx, item in SyncQueue {
+        if item.state = "new"
+            newCnt++
+        else
+            chgCnt++
+        totalBytes += item.size
+
+        if idx <= previewLimit {
+            stateLabel := item.state = "new" ? L("Новий", "New") : L("Змінено", "Modified")
+            lv.Add("", stateLabel, item.area, item.rel, FormatBytesHuman(item.size))
+        }
+    }
+
+    progBar.Value := 100
+
+    if SyncQueue.Length = 0 {
+        statusLbl.Value := L(
+            "Усе вже синхронізовано! Без змін: " skippedCount " файлів.",
+            "Everything is already in sync! Unchanged: " skippedCount " files."
+        )
+        return
+    }
+
+    extraNote := SyncQueue.Length > previewLimit
+        ? L(" (у списку показані перші " previewLimit ")", " (showing first " previewLimit ")")
+        : ""
+
+    statusLbl.Value := L(
+        "Нових: " newCnt " · Змінених: " chgCnt " · Без змін: " skippedCount " · До копіювання: " FormatBytesHuman(totalBytes) . extraNote,
+        "New: " newCnt " · Modified: " chgCnt " · Unchanged: " skippedCount " · To copy: " FormatBytesHuman(totalBytes) . extraNote
+    )
+    syncBtn.Enabled := true
+}
+
+RunSyncExecute(targetEdit, dirPush, chkWww, chkDb, lv, statusLbl, syncBtn, analyzeBtn, progBar) {
+    global SyncQueue, SyncIsRunning, BaseDir, ServerStarted
+
+    if SyncIsRunning || SyncQueue.Length = 0
+        return
+
+    dirs := ValidateSyncFolders(targetEdit.Value, dirPush.Value)
+    if !IsObject(dirs)
+        return
+
+    hasDbItems := false
+    for item in SyncQueue {
+        if item.area = "MariaDB" {
+            hasDbItems := true
+            break
+        }
+    }
+
+    otherDir := dirPush.Value ? dirs.dst : dirs.src
+    if hasDbItems {
+        otherMysql := FindProcessesByDir(["mysqld.exe", "mariadbd.exe"], otherDir "\bin\mysql")
+        if otherMysql.Length > 0 {
+            MsgBox(
+                L(
+                    "На другому сервері зараз запущена MariaDB (" otherDir ").`n"
+                    . "Зупиніть інший UAServer перед синхронізацією баз даних, щоб не пошкодити таблиці.",
+                    "MariaDB is currently running in the target server (" otherDir ").`n"
+                    . "Stop the other UAServer before syncing databases."
+                ),
+                "UAServer",
+                "Iconx"
+            )
+            return
+        }
+    }
+
+    SyncIsRunning := true
+    syncBtn.Enabled := false
+    analyzeBtn.Enabled := false
+    wasServerRunning := ServerStarted
+
+    try {
+        if hasDbItems && ServerStarted {
+            statusLbl.Value := L("Зупинка локальної MariaDB перед копіюванням баз...", "Stopping local MariaDB before copying databases...")
+            if !StopServer()
+                throw Error(L("Не вдалося зупинити локальну MariaDB.", "Could not stop local MariaDB."))
+        }
+
+        total := SyncQueue.Length
+        copied := 0
+        failed := 0
+
+        for idx, item in SyncQueue {
+            SplitPath(item.dst, , &dstParent)
+            if dstParent != "" && !DirExist(dstParent)
+                DirCreate(dstParent)
+
+            try {
+                FileCopy(item.src, item.dst, true)
+                copied++
+            } catch {
+                failed++
+            }
+
+            if Mod(idx, 10) = 0 || idx = total {
+                pct := Round((idx * 100) / total)
+                progBar.Value := pct
+                statusLbl.Value := L(
+                    "Копіювання: " idx " / " total " (" item.rel ")",
+                    "Copying: " idx " / " total " (" item.rel ")"
+                )
+            }
+        }
+
+        if hasDbItems && wasServerRunning {
+            statusLbl.Value := L("Повторний запуск сервера...", "Restarting server...")
+            StartServer()
+        }
+
+        SyncQueue := []
+        progBar.Value := 100
+        statusLbl.Value := L(
+            "Синхронізацію завершено! Скопійовано: " copied (failed > 0 ? ", помилок: " failed : ""),
+            "Sync completed! Copied: " copied (failed > 0 ? ", errors: " failed : "")
+        )
+        TrayTip("UAServer Free", L("Синхронізацію завершено (" copied " файлів).", "Sync complete (" copied " files)."), 2)
+
+    } catch as err {
+        statusLbl.Value := L("Помилка синхронізації: ", "Sync error: ") . err.Message
+        MsgBox(err.Message, "UAServer", "Iconx")
+    } finally {
+        SyncIsRunning := false
+        analyzeBtn.Enabled := true
+    }
+}
+
+; ============================================================
+; КЕРУВАННЯ PHP-CGI WORKERS ТА ТРИГЕРОМ СИНХРОНІЗАЦІЇ
 ; ============================================================
 
 StartPhpWorkerOnPort(port) {
@@ -1568,7 +1975,12 @@ StartPhpWorkerOnPort(port) {
 }
 
 WatchProcesses(*) {
-    global ServerStarted, IsStopping, PhpWorkers
+    global ServerStarted, IsStopping, PhpWorkers, SyncTriggerFile
+
+    if FileExist(SyncTriggerFile) {
+        try FileDelete(SyncTriggerFile)
+        ShowSyncWindow()
+    }
 
     if !ServerStarted || IsStopping
         return
@@ -1583,7 +1995,7 @@ WatchProcesses(*) {
 }
 
 ; ============================================================
-; ЗАПУСК СЕРВЕРА
+; ЗАПУСК СЕРВЕРА (МАКСИМАЛЬНО ШВИДКИЙ ПАРАЛЕЛЬНИЙ СТАРТ)
 ; ============================================================
 
 ResolveRuntimePorts() {
@@ -1659,57 +2071,76 @@ StartServer(*) {
     }
 
     try {
-        WriteStartupLog("=== Start requested. BaseDir=" BaseDir " ===")
+        WriteStartupLog("=== Fast start requested. BaseDir=" BaseDir " ===")
 
-        ; Перевіряємо та резервуємо вільні порти на поточному ПК
         ResolveRuntimePorts()
-        WriteStartupLog("Resolved ports: HTTP=" CurPort ", PHP=" PhpPort ", MariaDB=" MysqlPort)
-
-        ; Прибираємо залишені попереднім збоєм ib*.tmp та старий mysqld.pid
         CleanupStaleTempFiles()
 
-        ; Оновлюємо конфіги для поточного розташування ДО ініціалізації/запуску
         WritePhpConfig()
-        WriteStartupLog("PHP configuration ready: " PhpIni)
-
         WriteMysqlConfig()
         EnsureMysqlData()
-        WriteStartupLog("MariaDB configuration ready: " MysqlIni)
-
         EnsurePhpMyAdminConfig()
         WriteNginxConfig()
-        WriteStartupLog("Nginx configuration ready: " NginxConf)
 
-        BuildStartPage(false)
+        ; Перевіряємо конфіг Nginx із захопленням реального stderr
+        nginxArgs := GetNginxCliArgs()
+        nginxTestLog := LogsDir "\nginx_test.log"
+        if FileExist(nginxTestLog)
+            try FileDelete(nginxTestLog)
 
-        ; Тестуємо Nginx з відносним -p . та WorkingDir = NginxDir
-        testCommand := '"' NginxExe '" -t -p . -c conf/nginx.conf'
-        testResult := RunWait(testCommand, NginxDir, "Hide")
+        cmdTest := 'cmd.exe /c ""' NginxExe '" -t ' nginxArgs ' > "' nginxTestLog '" 2>&1"'
+        testResult := RunWait(cmdTest, NginxDir, "Hide")
 
         if testResult != 0 {
-            nginxErr := ReadLastLogLine(LogsDir "\nginx_error.log")
+            testDetails := ""
+            if FileExist(nginxTestLog) {
+                try testDetails := Trim(FileRead(nginxTestLog, "UTF-8"))
+            }
+            if testDetails = ""
+                testDetails := ReadLastLogLine(LogsDir "\nginx_error.log")
+
             throw Error(
                 L("Nginx не пройшов перевірку конфігурації. Код: ", "Nginx configuration test failed. Exit code: ") . testResult
-                . (nginxErr != "" ? "`n" nginxErr : "")
-                . "`n" L("Перевір logs/nginx_error.log.", "Check logs/nginx_error.log.")
+                . (testDetails != "" ? "`n`n" testDetails : "")
             )
         }
-        WriteStartupLog("Nginx config test passed.")
 
-        ; Запускаємо пул PHP FastCGI worker-ів
+        ; Готуємо стартову сторінку й міст синхронізації ДО запуску Nginx
+        ServerStarted := true
+        BuildStartPage(false)
+
+        ; Запускаємо MariaDB, PHP FastCGI пул і Nginx паралельно для миттєвого старту
+        Run('"' MysqlExe '" --defaults-file=my.ini', MysqlDir, "Hide", &MysqlPID)
+
         for index, worker in PhpWorkers {
             pid := StartPhpWorkerOnPort(worker.port)
             PhpWorkers[index].pid := pid
         }
 
-        Sleep(450)
+        Run('"' NginxExe '" ' nginxArgs, NginxDir, "Hide", &NginxPID)
+
+        ; Чекаємо появи сокетів Nginx + PHP (на SSD ~80-150 мс)
+        waitStart := A_TickCount
+        while (A_TickCount - waitStart < 3000) {
+            if !IsTcpPortFree(CurPort) && !IsTcpPortFree(PhpWorkers[1].port)
+                break
+            Sleep(40)
+        }
+
+        if IsTcpPortFree(CurPort) {
+            nginxErr := ReadLastLogLine(LogsDir "\nginx_error.log")
+            throw Error(
+                L("Nginx не запустився.", "Nginx failed to start.")
+                . (nginxErr != "" ? "`n" nginxErr : "")
+                . "`n" L("Перевір logs/nginx_error.log.", "Check logs/nginx_error.log.")
+            )
+        }
 
         activeWorkers := 0
         for worker in PhpWorkers {
             if worker.pid && ProcessExist(worker.pid)
                 activeWorkers++
         }
-
         if activeWorkers = 0 {
             phpErr := ReadLastLogLine(LogsDir "\php_error.log")
             throw Error(
@@ -1718,16 +2149,11 @@ StartServer(*) {
                 . "`n" L("Перевір logs/php_error.log.", "Check logs/php_error.log.")
             )
         }
-        WriteStartupLog("PHP FastCGI pool started. Workers=" activeWorkers)
 
-        ; Запускаємо MariaDB (з WorkingDir = MysqlDir)
-        mysqlCommand := '"' MysqlExe '" --defaults-file=my.ini'
-        Run(mysqlCommand, MysqlDir, "Hide", &MysqlPID)
-
-        if !WaitForMysqlReady(30000, MysqlPID) {
+        if !WaitForMysqlReady(25000, MysqlPID) {
             logPath := LogsDir "\mysql_error.log"
             lastMysqlErr := ReadLastLogLine(logPath)
-            WriteStartupLog("MariaDB startup failed or timed out. Last error: " lastMysqlErr)
+            WriteStartupLog("MariaDB startup failed. Last error: " lastMysqlErr)
 
             throw Error(
                 L("MariaDB не вдалося запустити або вона не відповідає.", "MariaDB failed to start or is not responding.")
@@ -1739,35 +2165,10 @@ StartServer(*) {
         actualMysqlPID := FindLocalMysqlPID()
         if actualMysqlPID
             MysqlPID := actualMysqlPID
-        WriteStartupLog("MariaDB ready. PID=" MysqlPID)
 
-        ; Запускаємо Nginx тільки після повної готовності PHP і MariaDB
-        nginxCommand := '"' NginxExe '" -p . -c conf/nginx.conf'
-        Run(nginxCommand, NginxDir, "Hide", &NginxPID)
-
-        Sleep(450)
-
-        if !NginxPID || !ProcessExist(NginxPID) {
-            nginxList := FindProcessesByDir(["nginx.exe"], NginxDir)
-            if nginxList.Length > 0
-                NginxPID := nginxList[1].pid
-            else {
-                nginxErr := ReadLastLogLine(LogsDir "\nginx_error.log")
-                throw Error(
-                    L("Nginx не запустився.", "Nginx failed to start.")
-                    . (nginxErr != "" ? "`n" nginxErr : "")
-                    . "`n" L("Перевір logs/nginx_error.log.", "Check logs/nginx_error.log.")
-                )
-            }
-        }
-        WriteStartupLog("Nginx started. PID=" NginxPID)
-
-        ServerStarted := true
-        SetTimer(WatchProcesses, 2500)
-
-        BuildStartPage(false)
         UpdateMenu()
 
+        SetTimer(WatchProcesses, 400)
         SetTimer(RefreshRemoteContentBg, -1500)
 
         notice := L("Локальний сервер запущено.", "Local server started.")
@@ -1795,14 +2196,15 @@ StartServer(*) {
 }
 
 ; ============================================================
-; ЗУПИНКА СЕРВЕРА (ШТАТНО, БЕЗ ВТРАТИ ДАНИХ MARIADB)
+; ЗУПИНКА СЕРВЕРА (БЕЗ ЗАЙВОГО WMI НА ХОЛОДНОМУ СТАРТІ)
 ; ============================================================
 
 StopServer(*) {
     global NginxExe, NginxDir, NginxConf, PhpDir
     global MysqlAdminExe, MysqlDir, MysqlPort, MysqlPidFile
     global NginxPID, PhpWorkers, MysqlPID
-    global ServerStarted, IsStopping
+    global DefaultHttpPort, DefaultPhpPort, DefaultMysqlPort
+    global ServerStarted, IsStopping, CurPort
 
     if IsStopping
         return true
@@ -1812,45 +2214,44 @@ StopServer(*) {
     stopFailed := false
 
     try {
-        ; --------------------------------------------------------
-        ; 1. NGINX (зупиняємо ТІЛЬКИ якщо реально працює наш процес)
-        ; --------------------------------------------------------
-        runningNginx := FindProcessesByDir(["nginx.exe"], NginxDir)
-        if (NginxPID && ProcessExist(NginxPID)) || runningNginx.Length > 0 {
-            if FileExist(NginxExe) && FileExist(NginxConf) {
-                try RunWait('"' NginxExe '" -p . -c conf/nginx.conf -s quit', NginxDir, "Hide")
-            }
+        nginxPidFile := NginxDir "\logs\nginx.pid"
+        needNginxCheck := (NginxPID && ProcessExist(NginxPID)) || FileExist(nginxPidFile) || !IsTcpPortFree(CurPort) || !IsTcpPortFree(DefaultHttpPort)
 
-            startedAt := A_TickCount
-            while (A_TickCount - startedAt < 5000) {
-                stillAlive := (NginxPID && ProcessExist(NginxPID)) || (FindProcessesByDir(["nginx.exe"], NginxDir).Length > 0)
-                if !stillAlive
-                    break
-                Sleep(150)
-            }
+        if needNginxCheck {
+            runningNginx := FindProcessesByDir(["nginx.exe"], NginxDir)
+            if (NginxPID && ProcessExist(NginxPID)) || runningNginx.Length > 0 {
+                if FileExist(NginxExe) && FileExist(NginxConf) {
+                    try RunWait('"' NginxExe '" ' GetNginxCliArgs() ' -s quit', NginxDir, "Hide")
+                }
 
-            for proc in FindProcessesByDir(["nginx.exe"], NginxDir) {
-                try ProcessClose(proc.pid)
+                startedAt := A_TickCount
+                while (A_TickCount - startedAt < 4000) {
+                    stillAlive := (NginxPID && ProcessExist(NginxPID)) || (FindProcessesByDir(["nginx.exe"], NginxDir).Length > 0)
+                    if !stillAlive
+                        break
+                    Sleep(100)
+                }
+
+                for proc in FindProcessesByDir(["nginx.exe"], NginxDir) {
+                    try ProcessClose(proc.pid)
+                }
             }
         }
         NginxPID := 0
 
-        ; --------------------------------------------------------
-        ; 2. PHP FASTCGI WORKERS (усі екземпляри з нашої папки)
-        ; --------------------------------------------------------
         for worker in PhpWorkers {
             if worker.pid && ProcessExist(worker.pid)
                 try ProcessClose(worker.pid)
         }
-        for proc in FindProcessesByDir(["php-cgi.exe"], PhpDir) {
-            try ProcessClose(proc.pid)
+        if !IsTcpPortFree(DefaultPhpPort) {
+            for proc in FindProcessesByDir(["php-cgi.exe"], PhpDir) {
+                try ProcessClose(proc.pid)
+            }
         }
         PhpWorkers := []
 
-        ; --------------------------------------------------------
-        ; 3. MYSQL / MARIADB (штатний shutdown з очікуванням для флешки)
-        ; --------------------------------------------------------
-        localPID := FindLocalMysqlPID()
+        needMysqlCheck := (MysqlPID && ProcessExist(MysqlPID)) || FileExist(MysqlPidFile) || !IsTcpPortFree(MysqlPort) || !IsTcpPortFree(DefaultMysqlPort)
+        localPID := needMysqlCheck ? FindLocalMysqlPID() : 0
 
         if localPID {
             MysqlPID := localPID
@@ -1864,10 +2265,9 @@ StopServer(*) {
 
                 try RunWait(mysqlStopCommand, MysqlDir, "Hide")
 
-                ; На повільних USB-флешках скидання буферів InnoDB може тривати до 25-30 сек.
                 startedAt := A_TickCount
                 while ProcessExist(localPID) && (A_TickCount - startedAt < 30000)
-                    Sleep(200)
+                    Sleep(150)
 
                 if ProcessExist(localPID) {
                     stopFailed := true
@@ -1884,7 +2284,6 @@ StopServer(*) {
         }
 
         ServerStarted := false
-        WriteStartupLog("Stop completed. MariaDB PID=" MysqlPID ", stopFailed=" stopFailed)
 
     } finally {
         IsStopping := false
@@ -1896,7 +2295,7 @@ StopServer(*) {
                 "Не вдалося штатно зупинити MariaDB (можливо, змінено пароль root або процес ще записує дані)."
                 . "`n`nНовий процес не запускатиметься, щоб не пошкодити бази даних."
                 . "`n`nПеревір logs/mysql_error.log.",
-                "MariaDB could not be stopped cleanly (root password may have changed or flush is still in progress)."
+                "MariaDB could not be stopped cleanly."
                 . "`n`nA new process will not be started to protect your databases."
                 . "`n`nCheck logs/mysql_error.log."
             ),
@@ -1910,7 +2309,7 @@ StopServer(*) {
 }
 
 ; ============================================================
-; ВІДКРИТИ САЙТ
+; ВІДКРИТИ САЙТ / МЕНЮ ТРЕЮ
 ; ============================================================
 
 OpenSite(folder) {
@@ -1923,10 +2322,6 @@ OpenSite(folder) {
 CreateSiteHandler(folder) {
     return (*) => OpenSite(folder)
 }
-
-; ============================================================
-; МЕНЮ САЙТІВ
-; ============================================================
 
 BuildSitesMenu() {
     sitesMenu := Menu()
@@ -1942,10 +2337,6 @@ BuildSitesMenu() {
 
     return sitesMenu
 }
-
-; ============================================================
-; ГОЛОВНЕ МЕНЮ
-; ============================================================
 
 UpdateMenu() {
     global CurPort, WwwDir, LogsDir, CurPHP
@@ -1963,6 +2354,11 @@ UpdateMenu() {
     tray.Add(
         L("🗄 phpMyAdmin", "🗄 phpMyAdmin"),
         (*) => Run("http://localhost" portSuffix "/phpmyadmin/")
+    )
+
+    tray.Add(
+        L("🔁 Синхронізувати сервери...", "🔁 Sync servers..."),
+        ShowSyncWindow
     )
 
     tray.Add()
@@ -2027,10 +2423,6 @@ UpdateMenu() {
     tray.Add(L("❌ Вийти", "❌ Exit"), ExitUAServer)
 }
 
-; ============================================================
-; ПРО ПРОГРАМУ
-; ============================================================
-
 ShowAbout(*) {
     global AppVersion, CurPort, MysqlPort
 
@@ -2039,20 +2431,16 @@ ShowAbout(*) {
         . "`n`n"
         . L(
             "Портативний локальний сервер."
-            . "`nNginx + PHP FastCGI Pool + MariaDB + phpMyAdmin."
+            . "`nNginx + PHP FastCGI Pool + MariaDB + phpMyAdmin + Sync."
             . "`nHTTP порт: " CurPort " | MariaDB порт: " MysqlPort,
             "Portable local server."
-            . "`nNginx + PHP FastCGI Pool + MariaDB + phpMyAdmin."
+            . "`nNginx + PHP FastCGI Pool + MariaDB + phpMyAdmin + Sync."
             . "`nHTTP port: " CurPort " | MariaDB port: " MysqlPort
         ),
         "UAServer Free",
         "Iconi"
     )
 }
-
-; ============================================================
-; ПЕРЕВІРКА ОНОВЛЕНЬ GITHUB
-; ============================================================
 
 CheckForUpdates(*) {
     global AppVersion
