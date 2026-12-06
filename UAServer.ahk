@@ -3,16 +3,17 @@
 Persistent()
 
 ; ============================================================
-; UAServer Free 8.5.5
-; Портативний локальний сервер (Nginx + PHP + MariaDB + phpMyAdmin)
-; - Лівий клік (ЛКМ) і правий клік (ПКМ) у треї відкривають меню
-; - Миттєвий паралельний запуск без затримок
-; - Повна портативність (флешка, будь-яка літера диска, кирилиця)
-; - Розумна синхронізація між локальними серверами (USB <-> ПК)
+; UAServer Free 8.5.6
+; Портативний локальний сервер (Nginx + PHP FastCGI Pool + MariaDB + phpMyAdmin)
+; - Миттєвий паралельний запуск із кешуванням конфігів і підтримкою IPv6 [::]
+; - Меню в треї відкривається лівим кліком (ЛКМ) і правим кліком (ПКМ)
+; - Розумна синхронізація між локальними серверами (Флешка <-> ПК)
+; - Автоматичне оновлення з GitHub зі збереженням www та bin\mysql\data
 ; ============================================================
 
 global AppName := "UAServer Free"
-global AppVersion := "8.5.5"
+global AppVersion := "8.5.6"
+global AppBuildTag := "v8.5.6.0"
 global BaseDir := RTrim(A_ScriptDir, "\/")
 
 global DefaultHttpPort := 80
@@ -56,7 +57,8 @@ global NginxConf := NginxDir "\conf\nginx.conf"
 global PhpIni := PhpDir "\php.ini"
 global MysqlIni := MysqlDir "\my.ini"
 global MysqlPidFile := LogsDir "\mysqld.pid"
-global SyncTriggerFile := TmpDir "\sync.trigger"
+global SyncTriggerFile := A_Temp "\uaserver_sync_" RegExReplace(BaseDir, "[^A-Za-z0-9]", "_") ".trigger"
+global LegacySyncTriggerFile := TmpDir "\sync.trigger"
 
 global NginxPID := 0
 global PhpWorkers := []
@@ -68,6 +70,13 @@ global LanguageGuiRef := 0
 global SyncGuiRef := 0
 global SyncQueue := []
 global SyncIsRunning := false
+global UpdateGuiRef := 0
+global UpdateIsRunning := false
+global UpdateWorkerPID := 0
+global UpdateTimerFn := 0
+global UpdateStatusPath := ""
+global UpdatePs1Path := ""
+global UpdateZipPath := ""
 
 ; ============================================================
 ; ПЕРЕКЛАД І ПОЧАТКОВА МОВА (ДО ПЕРЕВІРКИ МЮТЕКСУ)
@@ -79,7 +88,17 @@ L(uk, en) {
 }
 
 DetectInitialLanguage() {
-    global Language, BaseDir, AvailableLanguages
+    global Language, BaseDir, AvailableLanguages, AppBuildTag
+
+    versionFile := BaseDir "\app\version.txt"
+    if FileExist(versionFile) {
+        try {
+            verTxt := Trim(FileRead(versionFile, "UTF-8"))
+            if verTxt != ""
+                AppBuildTag := verTxt
+        } catch {
+        }
+    }
 
     settingsFile := BaseDir "\settings.ini"
     savedLanguage := ""
@@ -181,6 +200,15 @@ PortableIniPath(path) {
     return NginxPath(path)
 }
 
+PortableWinPath(path) {
+    if HasNonAscii(path) {
+        shortPath := GetShortPath(path)
+        if !HasNonAscii(shortPath)
+            return StrReplace(shortPath, "/", "\")
+    }
+    return StrReplace(path, "/", "\")
+}
+
 WriteTextFile(path, content) {
     SplitPath(path, , &parentDir)
 
@@ -197,6 +225,27 @@ WriteTextFile(path, content) {
 ; МЕРЕЖЕВІ ПОРТИ (WINSOCK2, < 1 МС)
 ; ============================================================
 
+IsIpv6Available() {
+    wsaData := Buffer(512, 0)
+    if DllCall("ws2_32\WSAStartup", "ushort", 0x0202, "ptr", wsaData, "int") != 0
+        return false
+
+    ok := false
+    try {
+        sock6 := DllCall("ws2_32\socket", "int", 23, "int", 1, "int", 6, "ptr")
+        if sock6 != -1 {
+            addr6 := Buffer(28, 0)
+            NumPut("ushort", 23, addr6, 0)
+            if DllCall("ws2_32\bind", "ptr", sock6, "ptr", addr6, "int", 28, "int") = 0
+                ok := true
+            DllCall("ws2_32\closesocket", "ptr", sock6)
+        }
+    } finally {
+        DllCall("ws2_32\WSACleanup")
+    }
+    return ok
+}
+
 IsTcpPortFree(port) {
     wsaData := Buffer(512, 0)
     if DllCall("ws2_32\WSAStartup", "ushort", 0x0202, "ptr", wsaData, "int") != 0
@@ -207,10 +256,6 @@ IsTcpPortFree(port) {
     try {
         sock4 := DllCall("ws2_32\socket", "int", 2, "int", 1, "int", 6, "ptr")
         if sock4 != -1 {
-            opt := Buffer(4, 0)
-            NumPut("int", 1, opt, 0)
-            DllCall("ws2_32\setsockopt", "ptr", sock4, "int", 0xFFFF, "int", -5, "ptr", opt, "int", 4, "int")
-
             addr4 := Buffer(16, 0)
             NumPut("ushort", 2, addr4, 0)
             portNet := ((port & 0xFF) << 8) | ((port >> 8) & 0xFF)
@@ -226,10 +271,6 @@ IsTcpPortFree(port) {
         if isFree {
             sock6 := DllCall("ws2_32\socket", "int", 23, "int", 1, "int", 6, "ptr")
             if sock6 != -1 {
-                opt6 := Buffer(4, 0)
-                NumPut("int", 1, opt6, 0)
-                DllCall("ws2_32\setsockopt", "ptr", sock6, "int", 0xFFFF, "int", -5, "ptr", opt6, "int", 4, "int")
-
                 addr6 := Buffer(28, 0)
                 NumPut("ushort", 23, addr6, 0)
                 portNet := ((port & 0xFF) << 8) | ((port >> 8) & 0xFF)
@@ -413,6 +454,7 @@ SetPHP(version) {
     }
 
     IniWrite(version, BaseDir "\settings.ini", "General", "PHP")
+    IniWrite("", BaseDir "\settings.ini", "Cache", "ConfigSig")
     StartServer()
 }
 
@@ -426,7 +468,7 @@ UpdatePaths() {
     global WwwDir, TmpDir, LogsDir, HomeDir, CaCertFile
     global StartDir, StartPage, StartCache
     global NginxExe, PhpExe, MysqlExe, MysqlAdminExe, MysqlClientExe
-    global NginxConf, PhpIni, MysqlIni, MysqlPidFile, SyncTriggerFile
+    global NginxConf, PhpIni, MysqlIni, MysqlPidFile, SyncTriggerFile, LegacySyncTriggerFile
 
     NginxDir := BaseDir "\bin\nginx"
 
@@ -466,7 +508,8 @@ UpdatePaths() {
     PhpIni := PhpDir "\php.ini"
     MysqlIni := MysqlDir "\my.ini"
     MysqlPidFile := LogsDir "\mysqld.pid"
-    SyncTriggerFile := TmpDir "\sync.trigger"
+    SyncTriggerFile := A_Temp "\uaserver_sync_" RegExReplace(BaseDir, "[^A-Za-z0-9]", "_") ".trigger"
+    LegacySyncTriggerFile := TmpDir "\sync.trigger"
 }
 
 CreateDirs() {
@@ -495,7 +538,7 @@ CreateDirs() {
 }
 
 ; ============================================================
-; PHP.INI (ПОРТАТИВНИЙ + ШВИДКІСНИЙ + 7.4/8.5 СУМІСНИЙ)
+; PHP.INI (ПОРТАТИВНИЙ + ШВИДКІСНИЙ JIT + 7.4/8.5 СУМІСНИЙ)
 ; ============================================================
 
 WritePhpConfig() {
@@ -516,6 +559,9 @@ WritePhpConfig() {
     errReporting := isPhp74
         ? "E_ALL & ~E_NOTICE & ~E_WARNING & ~E_DEPRECATED & ~E_STRICT"
         : "E_ALL & ~E_NOTICE & ~E_WARNING & ~E_DEPRECATED"
+    jitConfig := isPhp74
+        ? ""
+        : "opcache.jit=tracing`nopcache.jit_buffer_size=64M`n"
 
     q := Chr(34)
 
@@ -584,6 +630,7 @@ WritePhpConfig() {
         . "opcache.interned_strings_buffer=16`n"
         . "opcache.max_accelerated_files=20000`n"
         . "opcache.revalidate_freq=2`n"
+        . jitConfig
 
     if FileExist(CaCertFile) {
         caPath := PortableIniPath(CaCertFile)
@@ -625,6 +672,8 @@ RefreshPortablePhpConfig() {
     foundCurlCa := false
     foundSslCa := false
     foundOpcacheZend := false
+    foundRealpath := false
+    foundJit := false
 
     for line in lines {
         trimmed := Trim(line)
@@ -647,6 +696,14 @@ RefreshPortablePhpConfig() {
         } else if RegExMatch(trimmed, "i)^mysqli\.default_port\s*=") {
             newLines.Push('mysqli.default_port = ' MysqlPort)
             foundMysqlPort := true
+        } else if RegExMatch(trimmed, "i)^realpath_cache_size\s*=") {
+            newLines.Push('realpath_cache_size = 4096K')
+            foundRealpath := true
+        } else if RegExMatch(trimmed, "i)^opcache\.jit\s*=") {
+            if !isPhp74 {
+                newLines.Push(trimmed)
+                foundJit := true
+            }
         } else if hasCa && RegExMatch(trimmed, "i)^curl\.cainfo\s*=") {
             newLines.Push('curl.cainfo = "' caPath '"')
             foundCurlCa := true
@@ -684,8 +741,16 @@ RefreshPortablePhpConfig() {
         newLines.Push('sys_temp_dir = "' tempDir '"')
     if !foundMysqlPort
         newLines.Push('mysqli.default_port = ' MysqlPort)
+    if !foundRealpath {
+        newLines.Push('realpath_cache_size = 4096K')
+        newLines.Push('realpath_cache_ttl = 600')
+    }
     if hasOpcacheDll && !foundOpcacheZend
         newLines.Push('zend_extension=opcache')
+    if !isPhp74 && !foundJit {
+        newLines.Push('opcache.jit=tracing')
+        newLines.Push('opcache.jit_buffer_size=64M')
+    }
     if hasCa && !foundCurlCa
         newLines.Push('curl.cainfo = "' caPath '"')
     if hasCa && !foundSslCa
@@ -725,7 +790,7 @@ OpenPhpIni(*) {
 }
 
 ; ============================================================
-; MYSQL / MARIADB CONFIG (ПОРТАТИВНІСТЬ + ШВИДКИЙ ЗАПУСК)
+; MYSQL / MARIADB CONFIG (MARIADB 12 СУМІСНИЙ + МАКСИМАЛЬНА ШВИДКІСТЬ)
 ; ============================================================
 
 WriteMysqlConfig() {
@@ -762,18 +827,20 @@ WriteMysqlConfig() {
         . "tmpdir=" q tempPath q "`n"
         . "pid-file=" q pidPath q "`n"
         . "log_error=" q logPath q "`n"
+        . "skip-name-resolve`n"
         . "character-set-server=utf8mb4`n"
         . "collation-server=utf8mb4_unicode_ci`n"
         . "max_connections=100`n"
         . "max_allowed_packet=256M`n"
         . "tmp_table_size=64M`n"
         . "max_heap_table_size=64M`n"
-        . "table_open_cache=400`n"
+        . "table_open_cache=800`n"
         . "thread_cache_size=16`n"
         . "default_storage_engine=InnoDB`n"
         . "innodb_buffer_pool_size=128M`n"
         . "innodb_log_buffer_size=16M`n"
         . "innodb_flush_log_at_trx_commit=2`n"
+        . "innodb_doublewrite=0`n"
         . "innodb_lock_wait_timeout=50`n"
         . "innodb_buffer_pool_load_at_startup=OFF`n"
         . "innodb_buffer_pool_dump_at_shutdown=OFF`n"
@@ -838,7 +905,7 @@ EnsurePhpMyAdminConfig() {
 }
 
 ; ============================================================
-; NGINX CONFIG (ПЕРЕВІРЕНІ ШЛЯХИ + WORKER POOL + ШВИДКІСТЬ)
+; NGINX CONFIG (IPv4 + IPv6 БЕЗ ЗАТРИМКИ LOCALHOST + КЕШ)
 ; ============================================================
 
 UseRelativeNginxPaths() {
@@ -849,7 +916,7 @@ UseRelativeNginxPaths() {
         || HasNonAscii(PortableIniPath(PhpMyAdminDir))
 }
 
-WriteNginxConfig() {
+WriteNginxConfig(enableIpv6 := false) {
     global NginxDir, WwwDir, LogsDir, PhpMyAdminDir
     global NginxConf, CurPort, PhpWorkers
 
@@ -865,6 +932,8 @@ WriteNginxConfig() {
     upstreamServers := ""
     for worker in PhpWorkers
         upstreamServers .= "        server 127.0.0.1:" worker.port " max_fails=0;`n"
+
+    ipv6Listen := enableIpv6 ? "        listen [::]:" CurPort ";`n" : ""
 
     q := Chr(34)
 
@@ -889,6 +958,9 @@ WriteNginxConfig() {
         . "    client_body_timeout 1800;`n"
         . "    send_timeout 1800;`n"
         . "    access_log off;`n"
+        . "    open_file_cache max=2000 inactive=20s;`n"
+        . "    open_file_cache_valid 30s;`n"
+        . "    open_file_cache_min_uses 2;`n"
         . "`n"
         . "    gzip on;`n"
         . "    gzip_comp_level 4;`n"
@@ -902,6 +974,7 @@ WriteNginxConfig() {
         . "`n"
         . "    server {`n"
         . "        listen " CurPort ";`n"
+        . ipv6Listen
         . "        server_name localhost 127.0.0.1;`n"
         . "        root " q rootPath q ";`n"
         . "        index index.php index.html index.htm;`n"
@@ -1087,7 +1160,7 @@ ReadLastLogLine(logPath) {
 }
 
 CleanupStaleTempFiles() {
-    global TmpDir, MysqlPidFile, SyncTriggerFile
+    global TmpDir, MysqlPidFile, SyncTriggerFile, LegacySyncTriggerFile
 
     try {
         loop files TmpDir "\ib*.tmp"
@@ -1099,6 +1172,8 @@ CleanupStaleTempFiles() {
         try FileDelete(MysqlPidFile)
     if FileExist(SyncTriggerFile)
         try FileDelete(SyncTriggerFile)
+    if FileExist(LegacySyncTriggerFile)
+        try FileDelete(LegacySyncTriggerFile)
 }
 
 ; ============================================================
@@ -1175,13 +1250,11 @@ WaitForMysqlReady(timeoutMs := 25000, expectedPid := 0) {
 
     startedAt := A_TickCount
 
-    ; Чекаємо, доки MariaDB відкриє TCP-сокет (перевірка без запуску процесів < 0.1 мс)
     while (A_TickCount - startedAt) < timeoutMs {
         if expectedPid && !ProcessExist(expectedPid)
             return false
 
         if !IsTcpPortFree(MysqlPort) {
-            ; Коли сокет відкрився, виконуємо єдину швидку перевірку SQL-клієнтом (якщо він є)
             if !FileExist(MysqlClientExe)
                 return true
 
@@ -1195,7 +1268,7 @@ WaitForMysqlReady(timeoutMs := 25000, expectedPid := 0) {
             }
         }
 
-        Sleep(60)
+        Sleep(50)
     }
 
     return false
@@ -1349,7 +1422,7 @@ RefreshRemoteContentBg(*) {
 }
 
 ; ============================================================
-; СТАРТОВА СТОРІНКА + ТРИГЕР СИНХРОНІЗАЦІЇ З БРАУЗЕРА
+; СТАРТОВА СТОРІНКА + ТРИГЕР СИНХРОНІЗАЦІЇ + ЛІЧИЛЬНИК ШВИДКОСТІ
 ; ============================================================
 
 EnsureHomeSyncBridge() {
@@ -1357,15 +1430,15 @@ EnsureHomeSyncBridge() {
 
     syncPhp := "<?php`n"
         . "header('Content-Type: application/json; charset=utf-8');`n"
-        . "$trigger = dirname(__DIR__, 2) . '/tmp/sync.trigger';`n"
+        . "$trigger = getenv('UASERVER_SYNC_TRIGGER') ?: (dirname(__DIR__, 2) . '/tmp/sync.trigger');`n"
         . "@file_put_contents($trigger, (string)time());`n"
         . "echo json_encode(['ok' => true]);`n"
 
     WriteTextFile(HomeDir "\sync-trigger.php", syncPhp)
 }
 
-BuildStartPage(fetchRemote := false) {
-    global HomeDir, Language, AppVersion
+BuildStartPage(fetchRemote := false, startupMs := 0) {
+    global HomeDir, Language, AppVersion, AppBuildTag
     global CurPHP, ServerStarted, CurPort, MysqlPort
     global StartDir, StartCache
 
@@ -1450,6 +1523,8 @@ BuildStartPage(fetchRemote := false) {
 
     syncBtnLabel := L("🔁 Синхронізувати сервери", "🔁 Sync servers")
     syncNotice := L("Вікно синхронізації відкрито на робочому столі.", "Sync window opened on your desktop.")
+    speedLabel := L("⚡ Відповідь сервера:", "⚡ Server response:")
+    startupLabel := startupMs > 0 ? L(" · Старт: " startupMs " мс", " · Startup: " startupMs " ms") : ""
 
     html := "<!DOCTYPE html>`n"
         . "<html lang='" Language "'>`n"
@@ -1465,6 +1540,8 @@ BuildStartPage(fetchRemote := false) {
         . ".brand{display:flex;align-items:center;justify-content:space-between;gap:15px;flex-wrap:wrap}`n"
         . ".brand-name{font-size:22px;font-weight:700;letter-spacing:.3px}`n"
         . ".version{font-size:12px;color:#c7def2}`n"
+        . ".badge-group{display:flex;align-items:center;gap:10px;flex-wrap:wrap}`n"
+        . ".speed-pill{font-size:12px;font-weight:600;padding:7px 12px;border-radius:30px;background:rgba(255,255,255,.14);color:#e2f1ff}`n"
         . ".badge{font-size:11px;font-weight:700;letter-spacing:1px;padding:8px 13px;border-radius:30px;background:#176b55;color:#fff}`n"
         . ".badge.offline{background:#a33a3a}`n"
         . "h1{font-size:30px;margin:28px 0 8px;font-weight:700}`n"
@@ -1506,8 +1583,11 @@ BuildStartPage(fetchRemote := false) {
         . "<header class='top'><div class='wrap'>`n"
         . "<div class='brand'>`n"
         . "<div><div class='brand-name'>▣ UAServer Free</div>"
-        . "<div class='version'>Version " AppVersion "</div></div>`n"
-        . "<div class='badge " statusClass "'>" serverLabel "</div>`n"
+        . "<div class='version'>" AppBuildTag startupLabel "</div></div>`n"
+        . "<div class='badge-group'>"
+        . "<div id='speed-meter' class='speed-pill'>" speedLabel " —</div>"
+        . "<div class='badge " statusClass "'>" serverLabel "</div>"
+        . "</div>`n"
         . "</div>`n"
         . "<h1>" headerTitle "</h1>`n"
         . "<p class='subtitle'>" headerSubtitle "</p>`n"
@@ -1517,7 +1597,7 @@ BuildStartPage(fetchRemote := false) {
         . "<div class='card'><div class='card-head'><span class='ico'>🌐</span>Nginx</div>"
         . "<div class='state " (ServerStarted ? "" : "offline") "'>" nginxStatus "</div></div>`n"
         . "<div class='card'><div class='card-head'><span class='ico'>⚙️</span>" phpStatus "</div>"
-        . "<div class='state " (ServerStarted ? "" : "offline") "'>" (ServerStarted ? L("FastCGI пул активний", "FastCGI pool active") : L("Зупинено", "Stopped")) "</div></div>`n"
+        . "<div class='state " (ServerStarted ? "" : "offline") "'>" (ServerStarted ? L("FastCGI пул + JIT активні", "FastCGI pool + JIT active") : L("Зупинено", "Stopped")) "</div></div>`n"
         . "<div class='card'><div class='card-head'><span class='ico'>🗄️</span>MariaDB</div>"
         . "<div class='state " (ServerStarted ? "" : "offline") "'>" mysqlStatus "</div></div>`n"
         . "</div>`n"
@@ -1533,7 +1613,10 @@ BuildStartPage(fetchRemote := false) {
         . "<div class='content'>" remoteContent "</div></section>`n"
         . "</main>`n"
         . "<footer>UAServer Free " AppVersion " · " L("Портативний локальний сервер", "Portable local server") "</footer>`n"
-        . "<script>function openSync(){fetch('/_uaserver-home/sync-trigger.php',{method:'POST'}).then(()=>{document.getElementById('sync-msg').textContent='" syncNotice "';}).catch(()=>{});}</script>`n"
+        . "<script>"
+        . "function openSync(){fetch('/_uaserver-home/sync-trigger.php',{method:'POST'}).then(()=>{document.getElementById('sync-msg').textContent='" syncNotice "';}).catch(()=>{});}"
+        . "window.addEventListener('load',function(){setTimeout(function(){var nav=performance.getEntriesByType('navigation')[0];if(nav){var ttfb=Math.max(1,Math.round(nav.responseStart-nav.requestStart));var load=Math.max(1,Math.round(nav.domContentLoadedEventEnd-nav.startTime));document.getElementById('speed-meter').textContent='" speedLabel " '+ttfb+' мс (DOM '+load+' мс)';}},20);});"
+        . "</script>`n"
         . "</body></html>"
 
     WriteTextFile(pagePath, html)
@@ -1637,7 +1720,7 @@ ShowSyncWindow(*) {
     targetEdit := syncGui.AddEdit("xm y+4 w530", savedTarget)
     browseBtn := syncGui.AddButton("x+8 yp-1 w100", L("Огляд...", "Browse..."))
 
-    dirGroupText := syncGui.AddText("xm y+12 w640", L("Напрямок:", "Direction:"))
+    syncGui.AddText("xm y+12 w640", L("Напрямок:", "Direction:"))
     dirPush := syncGui.AddRadio("xm y+4 Checked", L("Поточний сервер  →  Другий сервер (перенести зміни на ПК)", "Current server  →  Second server"))
     dirPull := syncGui.AddRadio("xm y+4", L("Другий сервер  →  Поточний сервер (забрати зміни сюди)", "Second server  →  Current server"))
 
@@ -1706,7 +1789,6 @@ ShouldSyncFile(srcFile, dstFile) {
 
     srcTime := FileGetTime(srcFile, "M")
     dstTime := FileGetTime(dstFile, "M")
-    ; Допуск 2 секунди враховує округлення часу на FAT32 / exFAT флешках
     if DateDiff(srcTime, dstTime, "Seconds") > 2
         return "changed"
 
@@ -1965,9 +2047,10 @@ RunSyncExecute(targetEdit, dirPush, chkWww, chkDb, lv, statusLbl, syncBtn, analy
 ; ============================================================
 
 StartPhpWorkerOnPort(port) {
-    global PhpExe, PhpIni, PhpDir
+    global PhpExe, PhpIni, PhpDir, SyncTriggerFile
 
     EnvSet("PHP_FCGI_MAX_REQUESTS", "10000")
+    EnvSet("UASERVER_SYNC_TRIGGER", SyncTriggerFile)
     phpCommand := '"' PhpExe '" -b 127.0.0.1:' port ' -c "' PhpIni '"'
     pid := 0
     Run(phpCommand, PhpDir, "Hide", &pid)
@@ -1975,10 +2058,13 @@ StartPhpWorkerOnPort(port) {
 }
 
 WatchProcesses(*) {
-    global ServerStarted, IsStopping, PhpWorkers, SyncTriggerFile
+    global ServerStarted, IsStopping, PhpWorkers, SyncTriggerFile, LegacySyncTriggerFile
 
     if FileExist(SyncTriggerFile) {
         try FileDelete(SyncTriggerFile)
+        ShowSyncWindow()
+    } else if FileExist(LegacySyncTriggerFile) {
+        try FileDelete(LegacySyncTriggerFile)
         ShowSyncWindow()
     }
 
@@ -1995,7 +2081,7 @@ WatchProcesses(*) {
 }
 
 ; ============================================================
-; ЗАПУСК СЕРВЕРА (МАКСИМАЛЬНО ШВИДКИЙ ПАРАЛЕЛЬНИЙ СТАРТ)
+; ЗАПУСК СЕРВЕРА (МИТТЄВИЙ СТАРТ ІЗ КЕШУВАННЯМ КОНФІГІВ)
 ; ============================================================
 
 ResolveRuntimePorts() {
@@ -2035,13 +2121,42 @@ ResolveRuntimePorts() {
     }
 }
 
-StartServer(*) {
+RunNginxTestWithDiagnostics(nginxArgs) {
+    global NginxExe, NginxDir, LogsDir
+
+    testResult := RunWait('"' NginxExe '" ' nginxArgs ' -t', NginxDir, "Hide")
+    if testResult = 0
+        return
+
+    nginxTestLog := LogsDir "\nginx_test.log"
+    if FileExist(nginxTestLog)
+        try FileDelete(nginxTestLog)
+
+    psCmd := "& '" StrReplace(NginxExe, "'", "''") "' " StrReplace(nginxArgs, "'", "''") " -t *>&1 | Out-File -FilePath '" StrReplace(nginxTestLog, "'", "''") "' -Encoding utf8"
+    try RunWait('powershell.exe -NoLogo -NoProfile -Command "' psCmd '"', NginxDir, "Hide")
+
+    testDetails := ""
+    if FileExist(nginxTestLog) {
+        try testDetails := Trim(FileRead(nginxTestLog, "UTF-8"))
+    }
+    if testDetails = ""
+        testDetails := ReadLastLogLine(LogsDir "\nginx_error.log")
+
+    throw Error(
+        L("Nginx не пройшов перевірку конфігурації. Код: ", "Nginx configuration test failed. Exit code: ") . testResult
+        . (testDetails != "" ? "`n`n" testDetails : "")
+    )
+}
+
+StartServer(openStartPage := false) {
     global NginxExe, PhpExe, MysqlExe
     global NginxDir, PhpDir, MysqlDir, PhpMyAdminDir
-    global NginxConf, PhpIni, MysqlIni
+    global NginxConf, PhpIni, MysqlIni, CaCertFile
     global NginxPID, PhpWorkers, MysqlPID
-    global ServerStarted, BaseDir, LogsDir
+    global ServerStarted, BaseDir, LogsDir, CurPHP
     global CurPort, MysqlPort, DefaultHttpPort, DefaultMysqlPort
+
+    bootBegin := A_TickCount
 
     if !StopServer()
         return
@@ -2071,46 +2186,45 @@ StartServer(*) {
     }
 
     try {
-        WriteStartupLog("=== Fast start requested. BaseDir=" BaseDir " ===")
-
         ResolveRuntimePorts()
         CleanupStaleTempFiles()
 
-        WritePhpConfig()
-        WriteMysqlConfig()
-        EnsureMysqlData()
-        EnsurePhpMyAdminConfig()
-        WriteNginxConfig()
+        settingsFile := BaseDir "\settings.ini"
+        hasIpv6 := IsIpv6Available()
 
-        ; Перевіряємо конфіг Nginx із захопленням реального stderr
+        workersSig := ""
+        for w in PhpWorkers
+            workersSig .= (workersSig != "" ? "," : "") . w.port
+
+        currentSig := BaseDir "|" CurPHP "|" CurPort "|" MysqlPort "|" workersSig "|" (FileExist(CaCertFile) ? "1" : "0") "|" (hasIpv6 ? "1" : "0")
+        savedSig := IniRead(settingsFile, "Cache", "ConfigSig", "")
+
+        configsReady := (savedSig = currentSig)
+            && FileExist(PhpIni)
+            && FileExist(MysqlIni)
+            && FileExist(NginxConf)
+            && DirExist(MysqlDir "\data\mysql")
+
         nginxArgs := GetNginxCliArgs()
-        nginxTestLog := LogsDir "\nginx_test.log"
-        if FileExist(nginxTestLog)
-            try FileDelete(nginxTestLog)
 
-        cmdTest := 'cmd.exe /c ""' NginxExe '" -t ' nginxArgs ' > "' nginxTestLog '" 2>&1"'
-        testResult := RunWait(cmdTest, NginxDir, "Hide")
-
-        if testResult != 0 {
-            testDetails := ""
-            if FileExist(nginxTestLog) {
-                try testDetails := Trim(FileRead(nginxTestLog, "UTF-8"))
-            }
-            if testDetails = ""
-                testDetails := ReadLastLogLine(LogsDir "\nginx_error.log")
-
-            throw Error(
-                L("Nginx не пройшов перевірку конфігурації. Код: ", "Nginx configuration test failed. Exit code: ") . testResult
-                . (testDetails != "" ? "`n`n" testDetails : "")
-            )
+        if !configsReady {
+            WriteStartupLog("=== Regenerating configs. BaseDir=" BaseDir " ===")
+            WritePhpConfig()
+            WriteMysqlConfig()
+            EnsureMysqlData()
+            EnsurePhpMyAdminConfig()
+            WriteNginxConfig(hasIpv6)
+            RunNginxTestWithDiagnostics(nginxArgs)
+            IniWrite(currentSig, settingsFile, "Cache", "ConfigSig")
         }
 
-        ; Готуємо стартову сторінку й міст синхронізації ДО запуску Nginx
+        ; Готуємо стартову сторінку ДО запуску процесів
         ServerStarted := true
-        BuildStartPage(false)
+        BuildStartPage(false, A_TickCount - bootBegin)
 
-        ; Запускаємо MariaDB, PHP FastCGI пул і Nginx паралельно для миттєвого старту
-        Run('"' MysqlExe '" --defaults-file=my.ini', MysqlDir, "Hide", &MysqlPID)
+        ; Запускаємо MariaDB (з повним шляхом --defaults-file), PHP пул і Nginx паралельно
+        mysqlIniArg := PortableWinPath(MysqlIni)
+        Run('"' MysqlExe '" --defaults-file="' mysqlIniArg '"', MysqlDir, "Hide", &MysqlPID)
 
         for index, worker in PhpWorkers {
             pid := StartPhpWorkerOnPort(worker.port)
@@ -2119,12 +2233,12 @@ StartServer(*) {
 
         Run('"' NginxExe '" ' nginxArgs, NginxDir, "Hide", &NginxPID)
 
-        ; Чекаємо появи сокетів Nginx + PHP (на SSD ~80-150 мс)
+        ; Чекаємо лише сокета Nginx + PHP (~60-150 мс) і одразу відкриваємо стартову сторінку
         waitStart := A_TickCount
         while (A_TickCount - waitStart < 3000) {
             if !IsTcpPortFree(CurPort) && !IsTcpPortFree(PhpWorkers[1].port)
                 break
-            Sleep(40)
+            Sleep(25)
         }
 
         if IsTcpPortFree(CurPort) {
@@ -2150,6 +2264,11 @@ StartServer(*) {
             )
         }
 
+        if openStartPage {
+            portSuffix := CurPort = 80 ? "" : ":" CurPort
+            Run("http://localhost" portSuffix "/")
+        }
+
         if !WaitForMysqlReady(25000, MysqlPID) {
             logPath := LogsDir "\mysql_error.log"
             lastMysqlErr := ReadLastLogLine(logPath)
@@ -2166,12 +2285,13 @@ StartServer(*) {
         if actualMysqlPID
             MysqlPID := actualMysqlPID
 
+        BuildStartPage(false, A_TickCount - bootBegin)
         UpdateMenu()
 
-        SetTimer(WatchProcesses, 400)
+        SetTimer(WatchProcesses, 1000)
         SetTimer(RefreshRemoteContentBg, -1500)
 
-        notice := L("Локальний сервер запущено.", "Local server started.")
+        notice := L("Локальний сервер запущено за " (A_TickCount - bootBegin) " мс.", "Local server started in " (A_TickCount - bootBegin) " ms.")
         if CurPort != DefaultHttpPort || MysqlPort != DefaultMysqlPort {
             notice .= "`n" L(
                 "Порти адаптовано: HTTP=" CurPort ", MariaDB=" MysqlPort,
@@ -2229,7 +2349,7 @@ StopServer(*) {
                     stillAlive := (NginxPID && ProcessExist(NginxPID)) || (FindProcessesByDir(["nginx.exe"], NginxDir).Length > 0)
                     if !stillAlive
                         break
-                    Sleep(100)
+                    Sleep(80)
                 }
 
                 for proc in FindProcessesByDir(["nginx.exe"], NginxDir) {
@@ -2267,7 +2387,7 @@ StopServer(*) {
 
                 startedAt := A_TickCount
                 while ProcessExist(localPID) && (A_TickCount - startedAt < 30000)
-                    Sleep(150)
+                    Sleep(120)
 
                 if ProcessExist(localPID) {
                     stopFailed := true
@@ -2388,7 +2508,7 @@ UpdateMenu() {
 
     tray.Add(
         L("🔄 Перезапустити сервер", "🔄 Restart server"),
-        StartServer
+        (*) => StartServer(false)
     )
 
     tray.Add(
@@ -2416,6 +2536,7 @@ UpdateMenu() {
     tray.Add()
 
     tray.Add(L("🌐 Мова", "🌐 Language"), ShowLanguageSelector)
+    tray.Add(L("⬆ Перевірити оновлення", "⬆ Check for updates"), (*) => CheckForUpdates(false))
 
     tray.Add()
 
@@ -2424,17 +2545,17 @@ UpdateMenu() {
 }
 
 ShowAbout(*) {
-    global AppVersion, CurPort, MysqlPort
+    global AppVersion, AppBuildTag, CurPort, MysqlPort
 
     MsgBox(
-        "UAServer Free " AppVersion
+        "UAServer Free " AppVersion " (" AppBuildTag ")"
         . "`n`n"
         . L(
-            "Портативний локальний сервер."
-            . "`nNginx + PHP FastCGI Pool + MariaDB + phpMyAdmin + Sync."
+            "Надшвидкий портативний локальний сервер."
+            . "`nNginx + PHP FastCGI Pool (JIT) + MariaDB + phpMyAdmin + Sync."
             . "`nHTTP порт: " CurPort " | MariaDB порт: " MysqlPort,
-            "Portable local server."
-            . "`nNginx + PHP FastCGI Pool + MariaDB + phpMyAdmin + Sync."
+            "High-speed portable local server."
+            . "`nNginx + PHP FastCGI Pool (JIT) + MariaDB + phpMyAdmin + Sync."
             . "`nHTTP port: " CurPort " | MariaDB port: " MysqlPort
         ),
         "UAServer Free",
@@ -2442,56 +2563,287 @@ ShowAbout(*) {
     )
 }
 
-CheckForUpdates(*) {
-    global AppVersion
+; ============================================================
+; АВТООНОВЛЕННЯ З GITHUB (З ПРОГРЕСОМ І ШВИДКІСТЮ МБ/С)
+; ============================================================
+
+CompareBuildVersions(remoteTag, localTag) {
+    rClean := RegExReplace(remoteTag, "^v", "")
+    lClean := RegExReplace(localTag, "^v", "")
+
+    ; Відкидаємо суфікс типу -portable-32 і порівнюємо числові сегменти
+    if RegExMatch(rClean, "^([\d\.]+)-portable-(\d+)$", &rm)
+        rClean := rm[1] "." rm[2]
+    if RegExMatch(lClean, "^([\d\.]+)-portable-(\d+)$", &lm)
+        lClean := lm[1] "." lm[2]
+
+    rParts := StrSplit(RegExReplace(rClean, "[^\d\.]", ""), ".")
+    lParts := StrSplit(RegExReplace(lClean, "[^\d\.]", ""), ".")
+    maxLen := Max(rParts.Length, lParts.Length)
+
+    loop maxLen {
+        rv := A_Index <= rParts.Length && IsInteger(rParts[A_Index]) ? Integer(rParts[A_Index]) : 0
+        lv := A_Index <= lParts.Length && IsInteger(lParts[A_Index]) ? Integer(lParts[A_Index]) : 0
+        if rv > lv
+            return 1
+        if rv < lv
+            return -1
+    }
+    return 0
+}
+
+CheckForUpdates(silent := true) {
+    global AppVersion, AppBuildTag, UpdateIsRunning
+
+    if UpdateIsRunning
+        return
 
     apiUrl := "https://api.github.com/repos/portallcomua/uaserver/releases/latest"
-    releaseUrl := "https://github.com/portallcomua/uaserver/releases/latest"
+    fallbackZip := "https://github.com/portallcomua/uaserver/releases/latest/download/UAServer-Full.zip"
 
     try {
         request := ComObject("WinHttp.WinHttpRequest.5.1")
-
-        request.SetTimeouts(1500, 1500, 2500, 2500)
+        request.SetTimeouts(1500, 1500, 3000, 3000)
         request.Open("GET", apiUrl, false)
-
-        request.SetRequestHeader("User-Agent", "UAServer-Free")
+        request.SetRequestHeader("User-Agent", "UAServer-Free/" AppVersion)
         request.SetRequestHeader("Accept", "application/vnd.github+json")
-
         request.Send()
 
-        if request.Status != 200
+        if request.Status != 200 {
+            if !silent
+                MsgBox(L("Не вдалося перевірити оновлення на GitHub.", "Failed to check GitHub updates."), "UAServer Free", "Icon!")
             return
+        }
 
         responseText := request.ResponseText
-
-        if !RegExMatch(responseText, '"tag_name"\s*:\s*"([^"]+)"', &match)
+        if !RegExMatch(responseText, '"tag_name"\s*:\s*"([^"]+)"', &match) {
+            if !silent
+                MsgBox(L("У вас актуальна версія: " AppBuildTag, "You have the latest version: " AppBuildTag), "UAServer Free", "Iconi")
             return
+        }
 
-        latestVersion := match[1]
+        latestTag := match[1]
+        cmp := CompareBuildVersions(latestTag, AppBuildTag)
 
-        latestNormalized := RegExReplace(latestVersion, "^v", "")
-        currentNormalized := RegExReplace(AppVersion, "^v", "")
+        if cmp > 0 {
+            downloadUrl := fallbackZip
+            if RegExMatch(responseText, '"browser_download_url"\s*:\s*"([^"]*UAServer-Full\.zip)"', &dlMatch)
+                downloadUrl := dlMatch[1]
 
-        if VerCompare(latestNormalized, currentNormalized) > 0 {
             answer := MsgBox(
                 L(
-                    "Доступна нова версія: " latestVersion
-                    . "`nВстановлена версія: " AppVersion
-                    . "`n`nВідкрити сторінку релізу GitHub?"
-                    . "`nОновлення поки встановлюється вручну.",
-                    "New version available: " latestVersion
-                    . "`nInstalled version: " AppVersion
-                    . "`n`nOpen GitHub release page?"
-                    . "`nUpdates must currently be installed manually."
+                    "Доступна нова версія: " latestTag
+                    . "`nПоточна версія: " AppBuildTag
+                    . "`n`nЗавантажити й оновити UAServer автоматично з GitHub?"
+                    . "`n(Ваші сайти www, бази даних bin\mysql\data та settings.ini збережуться.)",
+                    "New version available: " latestTag
+                    . "`nCurrent version: " AppBuildTag
+                    . "`n`nDownload and update UAServer automatically from GitHub?"
+                    . "`n(Your www sites, bin\mysql\data databases and settings.ini will be preserved.)"
                 ),
                 "UAServer Free",
                 "YesNo Iconi"
             )
 
             if answer = "Yes"
-                Run(releaseUrl)
+                StartGitHubAutoUpdate(downloadUrl, latestTag)
+        } else if !silent {
+            MsgBox(
+                L("У вас встановлена найновіша версія (" AppBuildTag ").", "You already have the latest version (" AppBuildTag ")."),
+                "UAServer Free",
+                "Iconi"
+            )
         }
     } catch {
+        if !silent
+            MsgBox(L("Немає з'єднання з GitHub.", "Unable to connect to GitHub."), "UAServer Free", "Icon!")
+    }
+}
+
+StartGitHubAutoUpdate(downloadUrl, targetTag) {
+    global UpdateGuiRef, UpdateIsRunning, UpdateWorkerPID
+    global UpdateStatusPath, UpdatePs1Path, UpdateZipPath, BaseDir
+
+    if UpdateIsRunning
+        return
+
+    if !StopServer()
+        return
+
+    UpdateIsRunning := true
+    stamp := A_TickCount
+    UpdateZipPath := A_Temp "\UAServer-Update-" stamp ".zip"
+    UpdatePs1Path := A_Temp "\UAServer-Update-" stamp ".ps1"
+    UpdateStatusPath := A_Temp "\UAServer-Update-Status-" stamp ".txt"
+
+    updGui := Gui("+AlwaysOnTop -MaximizeBox", L("Оновлення UAServer з GitHub", "Updating UAServer from GitHub"))
+    UpdateGuiRef := updGui
+    updGui.SetFont("s10", "Segoe UI")
+
+    statusLbl := updGui.AddText("w500", L("Підготовка до завантаження " targetTag "...", "Preparing to download " targetTag "..."))
+    speedLbl := updGui.AddText("xm y+4 w500 c155b91", L("Швидкість: вимірювання...", "Speed: measuring..."))
+    progBar := updGui.AddProgress("xm y+8 w500 h18 Range0-100", 2)
+
+    updGui.OnEvent("Close", (*) => 0)
+    updGui.Show("AutoSize Center")
+
+    psUrl := StrReplace(downloadUrl, "'", "''")
+    psZip := StrReplace(UpdateZipPath, "'", "''")
+    psStatus := StrReplace(UpdateStatusPath, "'", "''")
+    psBase := StrReplace(BaseDir, "'", "''")
+    psStage := StrReplace(A_Temp "\UAServer-UpdStage-" stamp, "'", "''")
+    psTag := StrReplace(targetTag, "'", "''")
+
+    ps := "$ErrorActionPreference = 'Stop'`r`n"
+        . "$ProgressPreference = 'SilentlyContinue'`r`n"
+        . "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12`r`n"
+        . "Add-Type -AssemblyName System.Net.Http`r`n"
+        . "Add-Type -AssemblyName System.IO.Compression.FileSystem`r`n"
+        . "$statusFile = '" psStatus "'`r`n"
+        . "function Set-Status([string]$text) { [System.IO.File]::WriteAllText($statusFile, $text, [System.Text.Encoding]::UTF8) }`r`n"
+        . "try {`r`n"
+        . "    Set-Status 'DOWNLOAD|2|Завантаження оновлення " psTag " з GitHub...|Підключення...'`r`n"
+        . "    $handler = New-Object System.Net.Http.HttpClientHandler`r`n"
+        . "    $handler.AllowAutoRedirect = $true`r`n"
+        . "    $client = New-Object System.Net.Http.HttpClient($handler)`r`n"
+        . "    $client.Timeout = [TimeSpan]::FromMinutes(30)`r`n"
+        . "    $client.DefaultRequestHeaders.UserAgent.ParseAdd('UAServer-AutoUpdater/8.5.6')`r`n"
+        . "    $resp = $client.GetAsync('" psUrl "', [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()`r`n"
+        . "    $resp.EnsureSuccessStatusCode()`r`n"
+        . "    $total = $resp.Content.Headers.ContentLength`r`n"
+        . "    $stream = $resp.Content.ReadAsStreamAsync().GetAwaiter().GetResult()`r`n"
+        . "    $fs = [System.IO.File]::Create('" psZip "')`r`n"
+        . "    $buf = New-Object byte[] 262144`r`n"
+        . "    $readTotal = [int64]0`r`n"
+        . "    $lastBytes = [int64]0`r`n"
+        . "    $swTick = [System.Diagnostics.Stopwatch]::StartNew()`r`n"
+        . "    $emaSpeed = 0.0`r`n"
+        . "    while (($read = $stream.Read($buf, 0, $buf.Length)) -gt 0) {`r`n"
+        . "        $fs.Write($buf, 0, $read)`r`n"
+        . "        $readTotal += $read`r`n"
+        . "        $elapsedMs = $swTick.ElapsedMilliseconds`r`n"
+        . "        if ($elapsedMs -ge 250 -or ($total -and $readTotal -eq $total)) {`r`n"
+        . "            $sec = [math]::Max(0.05, $elapsedMs / 1000.0)`r`n"
+        . "            $instSpeed = ($readTotal - $lastBytes) / $sec`r`n"
+        . "            if ($emaSpeed -le 0) { $emaSpeed = $instSpeed } else { $emaSpeed = ($emaSpeed * 0.65) + ($instSpeed * 0.35) }`r`n"
+        . "            $lastBytes = $readTotal`r`n"
+        . "            $swTick.Restart()`r`n"
+        . "            $speedStr = if ($emaSpeed -ge 1048576) { ([math]::Round($emaSpeed / 1MB, 2).ToString('0.00') + ' МБ/с') } else { ([math]::Round($emaSpeed / 1KB, 0).ToString() + ' КБ/с') }`r`n"
+        . "            $mb = [math]::Round($readTotal / 1MB, 1)`r`n"
+        . "            if ($total -gt 0) {`r`n"
+        . "                $totMb = [math]::Round($total / 1MB, 1)`r`n"
+        . "                $pct = [math]::Min(75, [int](($readTotal * 75) / $total))`r`n"
+        . "                Set-Status ('DOWNLOAD|' + $pct + '|Завантаження: ' + $mb + ' / ' + $totMb + ' МБ|Швидкість: ' + $speedStr)`r`n"
+        . "            } else {`r`n"
+        . "                Set-Status ('DOWNLOAD|40|Завантаження: ' + $mb + ' МБ|Швидкість: ' + $speedStr)`r`n"
+        . "            }`r`n"
+        . "        }`r`n"
+        . "    }`r`n"
+        . "    $fs.Close(); $stream.Close(); $resp.Dispose(); $client.Dispose()`r`n"
+        . "    Set-Status 'APPLY|80|Розпакування та оновлення компонентів (www та data збережено)...|Встановлення...'`r`n"
+        . "    if (Test-Path '" psStage "') { Remove-Item '" psStage "' -Recurse -Force }`r`n"
+        . "    [System.IO.Compression.ZipFile]::ExtractToDirectory('" psZip "', '" psStage "')`r`n"
+        . "    foreach ($d in @('app','start','bin\nginx','bin\php85','bin\php74','bin\phpmyadmin')) {`r`n"
+        . "        $s = Join-Path '" psStage "' $d`r`n"
+        . "        $t = Join-Path '" psBase "' $d`r`n"
+        . "        if (Test-Path $s) { New-Item -ItemType Directory -Force -Path $t | Out-Null; Copy-Item ($s + '\*') $t -Recurse -Force }`r`n"
+        . "    }`r`n"
+        . "    foreach ($md in @('bin\mysql\bin','bin\mysql\lib','bin\mysql\share')) {`r`n"
+        . "        $s = Join-Path '" psStage "' $md`r`n"
+        . "        $t = Join-Path '" psBase "' $md`r`n"
+        . "        if (Test-Path $s) { New-Item -ItemType Directory -Force -Path $t | Out-Null; Copy-Item ($s + '\*') $t -Recurse -Force }`r`n"
+        . "    }`r`n"
+        . "    foreach ($f in @('UAServer.ahk','logo.ico','README.txt')) {`r`n"
+        . "        $s = Join-Path '" psStage "' $f`r`n"
+        . "        if (Test-Path $s) { Copy-Item $s (Join-Path '" psBase "' $f) -Force }`r`n"
+        . "    }`r`n"
+        . "    if (Test-Path (Join-Path '" psStage "' 'UAServer.exe')) {`r`n"
+        . "        Copy-Item (Join-Path '" psStage "' 'UAServer.exe') (Join-Path '" psBase "' 'UAServer.exe.new') -Force`r`n"
+        . "    }`r`n"
+        . "    Remove-Item '" psStage "' -Recurse -Force -ErrorAction SilentlyContinue`r`n"
+        . "    Remove-Item '" psZip "' -Force -ErrorAction SilentlyContinue`r`n"
+        . "    Set-Status 'DONE|100|Оновлення готове до перезапуску!|Завершення...'`r`n"
+        . "} catch {`r`n"
+        . "    Set-Status ('ERROR|0|' + $_.Exception.Message + '|Помилка')`r`n"
+        . "    exit 1`r`n"
+        . "}`r`n"
+
+    FileAppend(ps, UpdatePs1Path, "UTF-8")
+    UpdateWorkerPID := 0
+    Run('powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "' UpdatePs1Path '"', , "Hide", &UpdateWorkerPID)
+    UpdateTimerFn := (*) => PollGitHubUpdate(statusLbl, speedLbl, progBar)
+    SetTimer(UpdateTimerFn, 200)
+}
+
+PollGitHubUpdate(statusLbl, speedLbl, progBar) {
+    global UpdateWorkerPID, UpdateStatusPath, UpdatePs1Path, UpdateZipPath
+    global UpdateGuiRef, UpdateIsRunning, UpdateTimerFn, BaseDir, IsExiting
+
+    if FileExist(UpdateStatusPath) {
+        try {
+            line := Trim(FileRead(UpdateStatusPath, "UTF-8"))
+            parts := StrSplit(line, "|", , 4)
+            if parts.Length >= 3 {
+                state := parts[1]
+                pct := IsInteger(parts[2]) ? Integer(parts[2]) : 0
+                statusLbl.Value := parts[3]
+                if parts.Length >= 4
+                    speedLbl.Value := parts[4]
+                progBar.Value := pct
+
+                if state = "DONE" {
+                    if IsObject(UpdateTimerFn)
+                        SetTimer(UpdateTimerFn, 0)
+                    try FileDelete(UpdateStatusPath)
+                    try FileDelete(UpdatePs1Path)
+                    if IsObject(UpdateGuiRef) {
+                        try UpdateGuiRef.Destroy()
+                        UpdateGuiRef := 0
+                    }
+
+                    ; Очищуємо кеш конфігурацій перед першим запуском нової версії
+                    IniWrite("", BaseDir "\settings.ini", "Cache", "ConfigSig")
+
+                    newExe := BaseDir "\UAServer.exe.new"
+                    curExe := BaseDir "\UAServer.exe"
+                    if A_IsCompiled && FileExist(newExe) {
+                        swapCmd := 'Start-Sleep -Milliseconds 700; Move-Item -Force "' StrReplace(newExe, '"', '`"') '" "' StrReplace(curExe, '"', '`"') '"; Start-Process -FilePath "' StrReplace(curExe, '"', '`"') '" -WorkingDirectory "' StrReplace(BaseDir, '"', '`"') '"'
+                        Run('powershell.exe -NoLogo -NoProfile -WindowStyle Hidden -Command "' swapCmd '"', BaseDir, "Hide")
+                    } else {
+                        Run('"' A_AhkPath '" "' A_ScriptFullPath '"', BaseDir)
+                    }
+
+                    IsExiting := true
+                    ExitApp()
+                    return
+                } else if state = "ERROR" {
+                    if IsObject(UpdateTimerFn)
+                        SetTimer(UpdateTimerFn, 0)
+                    UpdateIsRunning := false
+                    try FileDelete(UpdateStatusPath)
+                    try FileDelete(UpdatePs1Path)
+                    try FileDelete(UpdateZipPath)
+                    if IsObject(UpdateGuiRef) {
+                        try UpdateGuiRef.Destroy()
+                        UpdateGuiRef := 0
+                    }
+                    MsgBox(L("Помилка автооновлення:`n", "Auto-update error:`n") . parts[3], "UAServer Free", "Iconx")
+                    return
+                }
+            }
+        } catch {
+        }
+    }
+
+    if UpdateWorkerPID && !ProcessExist(UpdateWorkerPID) && UpdateIsRunning {
+        if IsObject(UpdateTimerFn)
+            SetTimer(UpdateTimerFn, 0)
+        UpdateIsRunning := false
+        if IsObject(UpdateGuiRef) {
+            try UpdateGuiRef.Destroy()
+            UpdateGuiRef := 0
+        }
+        MsgBox(L("Процес оновлення несподівано завершився.", "Update process terminated unexpectedly."), "UAServer Free", "Iconx")
     }
 }
 
@@ -2554,11 +2906,6 @@ if FileExist(iconPath)
 
 UpdateMenu()
 
-StartServer()
+StartServer(true)
 
-if ServerStarted {
-    portSuffix := CurPort = 80 ? "" : ":" CurPort
-    Run("http://localhost" portSuffix "/")
-}
-
-SetTimer(CheckForUpdates, -5000)
+SetTimer(() => CheckForUpdates(true), -4000)

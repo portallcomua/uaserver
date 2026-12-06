@@ -14,15 +14,16 @@ if DirExist(defaultDir) && (FileExist(defaultDir "\UAServer.exe") || DirExist(de
 
 global installGui := Gui("+AlwaysOnTop", "Встановлення UAServer Free")
 installGui.SetFont("s10", "Segoe UI")
-installGui.AddText("w480", "Вкажіть папку для встановлення UAServer Free:")
-global pathEdit := installGui.AddEdit("w380", defaultDir)
-global browseBtn := installGui.AddButton("x+8 yp-1 w90", "Огляд...")
+installGui.AddText("w520", "Вкажіть папку для встановлення UAServer Free:")
+global pathEdit := installGui.AddEdit("w410", defaultDir)
+global browseBtn := installGui.AddButton("x+8 yp-1 w100", "Огляд...")
 browseBtn.OnEvent("Click", BrowseFolder)
-installGui.AddText("xm y+14 w480 c666666", "Інсталятор завантажить повний пакет, розпакує його та перевірить компоненти.")
-installGui.AddText("xm y+8 w480 c666666", "Для встановлення потрібен інтернет. Існуючі папки та бази даних не перезаписуються.")
+installGui.AddText("xm y+14 w520 c666666", "Інсталятор завантажить повний пакет, розпакує його та перевірить компоненти.")
+installGui.AddText("xm y+8 w520 c666666", "Для встановлення потрібен інтернет. Існуючі папки та бази даних не перезаписуються.")
 
-global statusText := installGui.AddText("xm y+14 w480 Hidden", "Підготовка...")
-global progressBar := installGui.AddProgress("xm y+6 w480 h18 Range0-100 Hidden", 0)
+global statusText := installGui.AddText("xm y+14 w520 Hidden", "Підготовка...")
+global speedText := installGui.AddText("xm y+4 w520 c155b91 Hidden", "")
+global progressBar := installGui.AddProgress("xm y+6 w520 h18 Range0-100 Hidden", 0)
 
 global installBtn := installGui.AddButton("xm y+16 w150 h32 Default", "Встановити")
 global cancelBtn := installGui.AddButton("x+10 yp w110 h32", "Скасувати")
@@ -65,7 +66,7 @@ CleanupTempFiles() {
 
 StartInstall(*) {
     global AppName, FullUrl, pathEdit, installGui
-    global statusText, progressBar, installBtn, browseBtn
+    global statusText, speedText, progressBar, installBtn, browseBtn
     global WorkerPID, ActiveZipPath, ActivePs1Path, ActiveStatusPath, ActiveTargetDir
 
     target := RTrim(Trim(pathEdit.Value), "\/")
@@ -103,6 +104,8 @@ StartInstall(*) {
     browseBtn.Enabled := false
     installBtn.Enabled := false
     statusText.Visible := true
+    speedText.Visible := true
+    speedText.Value := "Швидкість: вимірювання..."
     progressBar.Visible := true
     progressBar.Value := 2
     statusText.Value := "Крок 1/3: Завантаження повного пакета з GitHub..."
@@ -121,12 +124,12 @@ StartInstall(*) {
         . "$statusFile = '" psStatus "'`r`n"
         . "function Set-Status([string]$text) { [System.IO.File]::WriteAllText($statusFile, $text, [System.Text.Encoding]::UTF8) }`r`n"
         . "try {`r`n"
-        . "    Set-Status 'DOWNLOAD|0|Підключення до GitHub...'`r`n"
+        . "    Set-Status 'DOWNLOAD|0|Підключення до GitHub...|Очікування відповіді сервера...'`r`n"
         . "    $handler = New-Object System.Net.Http.HttpClientHandler`r`n"
         . "    $handler.AllowAutoRedirect = $true`r`n"
         . "    $client = New-Object System.Net.Http.HttpClient($handler)`r`n"
         . "    $client.Timeout = [TimeSpan]::FromMinutes(30)`r`n"
-        . "    $client.DefaultRequestHeaders.UserAgent.ParseAdd('UAServer-Online-Installer/8.5.5')`r`n"
+        . "    $client.DefaultRequestHeaders.UserAgent.ParseAdd('UAServer-Online-Installer/8.5.6')`r`n"
         . "    $resp = $client.GetAsync('" psUrl "', [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()`r`n"
         . "    $resp.EnsureSuccessStatusCode()`r`n"
         . "    $total = $resp.Content.Headers.ContentLength`r`n"
@@ -134,32 +137,48 @@ StartInstall(*) {
         . "    $fs = [System.IO.File]::Create('" psZip "')`r`n"
         . "    $buf = New-Object byte[] 262144`r`n"
         . "    $readTotal = [int64]0`r`n"
-        . "    $lastReport = [int64]0`r`n"
+        . "    $lastBytes = [int64]0`r`n"
+        . "    $swTotal = [System.Diagnostics.Stopwatch]::StartNew()`r`n"
+        . "    $swTick = [System.Diagnostics.Stopwatch]::StartNew()`r`n"
+        . "    $emaSpeed = 0.0`r`n"
         . "    while (($read = $stream.Read($buf, 0, $buf.Length)) -gt 0) {`r`n"
         . "        $fs.Write($buf, 0, $read)`r`n"
         . "        $readTotal += $read`r`n"
-        . "        if (($readTotal - $lastReport) -ge 524288 -or ($total -and $readTotal -eq $total)) {`r`n"
-        . "            $lastReport = $readTotal`r`n"
+        . "        $elapsedMs = $swTick.ElapsedMilliseconds`r`n"
+        . "        if ($elapsedMs -ge 250 -or ($total -and $readTotal -eq $total)) {`r`n"
+        . "            $sec = [math]::Max(0.05, $elapsedMs / 1000.0)`r`n"
+        . "            $instSpeed = ($readTotal - $lastBytes) / $sec`r`n"
+        . "            if ($emaSpeed -le 0) { $emaSpeed = $instSpeed } else { $emaSpeed = ($emaSpeed * 0.65) + ($instSpeed * 0.35) }`r`n"
+        . "            $lastBytes = $readTotal`r`n"
+        . "            $swTick.Restart()`r`n"
+        . "            $speedStr = if ($emaSpeed -ge 1048576) { ([math]::Round($emaSpeed / 1MB, 2).ToString('0.00') + ' МБ/с') } else { ([math]::Round($emaSpeed / 1KB, 0).ToString() + ' КБ/с') }`r`n"
         . "            $mb = [math]::Round($readTotal / 1MB, 1)`r`n"
         . "            if ($total -gt 0) {`r`n"
         . "                $totMb = [math]::Round($total / 1MB, 1)`r`n"
+        . "                $pctRaw = [math]::Round(($readTotal * 100.0) / $total, 0)`r`n"
         . "                $pct = [math]::Min(75, [int](($readTotal * 75) / $total))`r`n"
-        . "                Set-Status ('DOWNLOAD|' + $pct + '|Крок 1/3: Завантажено ' + $mb + ' / ' + $totMb + ' МБ')`r`n"
+        . "                $eta = ''`r`n"
+        . "                if ($emaSpeed -gt 1024) {`r`n"
+        . "                    $remSec = [int][math]::Ceiling(($total - $readTotal) / $emaSpeed)`r`n"
+        . "                    $eta = if ($remSec -ge 60) { (' · залишилось ~' + [math]::Floor($remSec / 60) + ' хв ' + ($remSec % 60) + ' с') } else { (' · залишилось ~' + $remSec + ' с') }`r`n"
+        . "                }`r`n"
+        . "                Set-Status ('DOWNLOAD|' + $pct + '|Крок 1/3: Завантажено ' + $mb + ' / ' + $totMb + ' МБ (' + $pctRaw + '%)|Швидкість: ' + $speedStr + $eta)`r`n"
         . "            } else {`r`n"
-        . "                Set-Status ('DOWNLOAD|35|Крок 1/3: Завантажено ' + $mb + ' МБ')`r`n"
+        . "                Set-Status ('DOWNLOAD|35|Крок 1/3: Завантажено ' + $mb + ' МБ|Швидкість: ' + $speedStr)`r`n"
         . "            }`r`n"
         . "        }`r`n"
         . "    }`r`n"
+        . "    $avgSpeed = if ($swTotal.Elapsed.TotalSeconds -gt 0) { [math]::Round(($readTotal / 1MB) / $swTotal.Elapsed.TotalSeconds, 2) } else { 0 }`r`n"
         . "    $fs.Close(); $stream.Close(); $resp.Dispose(); $client.Dispose()`r`n"
         . "    if (!(Test-Path -LiteralPath '" psZip "') -or (Get-Item -LiteralPath '" psZip "').Length -lt 1000000) { throw 'Архів не завантажився повністю.' }`r`n"
-        . "    Set-Status 'EXTRACT|80|Крок 2/3: Розпакування файлів (це швидше за стандартний ZIP)...'`r`n"
+        . "    Set-Status ('EXTRACT|80|Крок 2/3: Розпакування файлів...|Середня швидкість завантаження: ' + $avgSpeed + ' МБ/с')`r`n"
         . "    [System.IO.Compression.ZipFile]::ExtractToDirectory('" psZip "', '" psTarget "')`r`n"
-        . "    Set-Status 'VERIFY|95|Крок 3/3: Перевірка PHP, MariaDB, Nginx та phpMyAdmin...'`r`n"
+        . "    Set-Status 'VERIFY|95|Крок 3/3: Перевірка PHP, MariaDB, Nginx та phpMyAdmin...|Перевірка цілісності компонентів...'`r`n"
         . "    $required = @('UAServer.exe','logo.ico','bin\mysql\bin\mysqld.exe','bin\nginx\nginx.exe','bin\php85\php-cgi.exe','bin\php74\php-cgi.exe','bin\phpmyadmin\index.php','start\index.html','app\cacert.pem')`r`n"
         . "    foreach ($f in $required) { if (!(Test-Path -LiteralPath (Join-Path '" psTarget "' $f))) { throw ('Не знайдено файл: ' + $f) } }`r`n"
-        . "    Set-Status 'DONE|100|Встановлення завершено!'`r`n"
+        . "    Set-Status ('DONE|100|Встановлення завершено!|Середня швидкість: ' + $avgSpeed + ' МБ/с')`r`n"
         . "} catch {`r`n"
-        . "    Set-Status ('ERROR|0|' + $_.Exception.Message)`r`n"
+        . "    Set-Status ('ERROR|0|' + $_.Exception.Message + '|Помилка')`r`n"
         . "    exit 1`r`n"
         . "}`r`n"
 
@@ -167,24 +186,27 @@ StartInstall(*) {
 
     WorkerPID := 0
     Run('powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "' ActivePs1Path '"', , "Hide", &WorkerPID)
-    SetTimer(PollInstallProgress, 250)
+    SetTimer(PollInstallProgress, 200)
 }
 
 PollInstallProgress(*) {
     global WorkerPID, ActiveStatusPath, ActiveTargetDir, AppName
-    global statusText, progressBar, pathEdit, browseBtn, installBtn, installGui
+    global statusText, speedText, progressBar, pathEdit, browseBtn, installBtn, installGui
 
     if FileExist(ActiveStatusPath) {
         try {
             line := Trim(FileRead(ActiveStatusPath, "UTF-8"))
-            parts := StrSplit(line, "|", , 3)
+            parts := StrSplit(line, "|", , 4)
             if parts.Length >= 3 {
                 state := parts[1]
                 pct := IsInteger(parts[2]) ? Integer(parts[2]) : 0
                 msg := parts[3]
+                spd := parts.Length >= 4 ? parts[4] : ""
 
                 progressBar.Value := pct
                 statusText.Value := msg
+                if spd != ""
+                    speedText.Value := spd
 
                 if state = "DONE" {
                     SetTimer(PollInstallProgress, 0)
@@ -228,7 +250,7 @@ FinishInstallSuccess() {
 }
 
 FinishInstallError(reason) {
-    global AppName, pathEdit, browseBtn, installBtn, statusText, progressBar
+    global AppName, pathEdit, browseBtn, installBtn, statusText, speedText, progressBar
 
     CleanupTempFiles()
     pathEdit.Enabled := true
@@ -236,6 +258,7 @@ FinishInstallError(reason) {
     installBtn.Enabled := true
     progressBar.Value := 0
     statusText.Value := "Помилка встановлення."
+    speedText.Value := ""
 
     MsgBox(
         "Встановлення не завершилося." Chr(10) Chr(10) "Причина: " reason Chr(10) Chr(10) "Перевірте інтернет-з'єднання та повторіть спробу в порожню папку.",
