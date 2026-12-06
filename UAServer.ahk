@@ -3,7 +3,7 @@
 Persistent()
 
 ; ============================================================
-; UAServer Free 8.5.6
+; UAServer Free 8.5.7
 ; Портативний локальний сервер (Nginx + PHP FastCGI Pool + MariaDB + phpMyAdmin)
 ; - Миттєвий паралельний запуск із кешуванням конфігів і підтримкою IPv6 [::]
 ; - Меню в треї відкривається лівим кліком (ЛКМ) і правим кліком (ПКМ)
@@ -12,8 +12,8 @@ Persistent()
 ; ============================================================
 
 global AppName := "UAServer Free"
-global AppVersion := "8.5.6"
-global AppBuildTag := "v8.5.6.0"
+global AppVersion := "8.5.7"
+global AppBuildTag := "v8.5.7.0"
 global BaseDir := RTrim(A_ScriptDir, "\/")
 
 global DefaultHttpPort := 80
@@ -215,10 +215,61 @@ WriteTextFile(path, content) {
     if parentDir != "" && !DirExist(parentDir)
         DirCreate(parentDir)
 
-    if FileExist(path)
-        FileDelete(path)
+    if FileExist(path) {
+        try {
+            existing := FileRead(path, "UTF-8-RAW")
+            if existing == content
+                return
+        } catch {
+        }
+        try FileSetAttrib("-R", path)
+    }
 
-    FileAppend(content, path, "UTF-8-RAW")
+    lastErr := ""
+    loop 6 {
+        try {
+            f := FileOpen(path, "w", "UTF-8-RAW")
+            f.Write(content)
+            f.Close()
+            return
+        } catch as err {
+            lastErr := err
+            Sleep(30)
+        }
+    }
+
+    if IsObject(lastErr)
+        throw Error(lastErr.Message . " (" path ")", lastErr.What, lastErr.Extra)
+    throw Error("Unable to write file: " path)
+}
+
+SafeIniWrite(value, filePath, section, key) {
+    try {
+        if FileExist(filePath)
+            try FileSetAttrib("-R", filePath)
+        IniWrite(value, filePath, section, key)
+        return true
+    } catch {
+        return false
+    }
+}
+
+FormatStartupError(err) {
+    if !IsObject(err)
+        return String(err)
+    msg := err.Message
+    what := err.HasProp("What") ? Trim(err.What) : ""
+    extra := err.HasProp("Extra") ? Trim(String(err.Extra)) : ""
+    lineNum := err.HasProp("Line") ? err.Line : 0
+    if what != "" || lineNum {
+        loc := what != "" ? what : "Line"
+        if lineNum
+            loc .= ":" lineNum
+        msg .= "`n[" loc "]"
+    }
+    if extra != ""
+        msg .= " (" extra ")"
+    return msg
 }
 
 ; ============================================================
@@ -348,10 +399,10 @@ SetLanguage(lang) {
 
     Language := lang
 
-    IniWrite(lang, BaseDir "\settings.ini", "General", "Language")
+    SafeIniWrite(lang, BaseDir "\settings.ini", "General", "Language")
 
     UpdateMenu()
-    BuildStartPage(false)
+    try BuildStartPage(false)
 }
 
 ; ============================================================
@@ -453,8 +504,8 @@ SetPHP(version) {
         return
     }
 
-    IniWrite(version, BaseDir "\settings.ini", "General", "PHP")
-    IniWrite("", BaseDir "\settings.ini", "Cache", "ConfigSig")
+    SafeIniWrite(version, BaseDir "\settings.ini", "General", "PHP")
+    SafeIniWrite("", BaseDir "\settings.ini", "Cache", "ConfigSig")
     StartServer()
 }
 
@@ -1417,8 +1468,9 @@ RefreshRemoteContentBg(*) {
     }
 
     newContent := DownloadServerContent()
-    if newContent != "" && newContent != oldCache
-        BuildStartPage(false)
+    if newContent != "" && newContent != oldCache {
+        try BuildStartPage(false)
+    }
 }
 
 ; ============================================================
@@ -1680,8 +1732,8 @@ CreateDesktopShortcut(force := false) {
 
         if force {
             TrayTip(
-                "UAServer Free",
                 L("Ярлик UAServer створено на робочому столі.", "Desktop shortcut created."),
+                "UAServer Free",
                 1
             )
         }
@@ -1824,7 +1876,7 @@ ValidateSyncFolders(targetDir, pushMode) {
             return false
     }
 
-    IniWrite(other, BaseDir "\settings.ini", "Sync", "TargetDir")
+    SafeIniWrite(other, BaseDir "\settings.ini", "Sync", "TargetDir")
     return {
         src: pushMode ? BaseDir : other,
         dst: pushMode ? other : BaseDir
@@ -2031,7 +2083,7 @@ RunSyncExecute(targetEdit, dirPush, chkWww, chkDb, lv, statusLbl, syncBtn, analy
             "Синхронізацію завершено! Скопійовано: " copied (failed > 0 ? ", помилок: " failed : ""),
             "Sync completed! Copied: " copied (failed > 0 ? ", errors: " failed : "")
         )
-        TrayTip("UAServer Free", L("Синхронізацію завершено (" copied " файлів).", "Sync complete (" copied " files)."), 2)
+        TrayTip(L("Синхронізацію завершено (" copied " файлів).", "Sync complete (" copied " files)."), "UAServer Free", 1)
 
     } catch as err {
         statusLbl.Value := L("Помилка синхронізації: ", "Sync error: ") . err.Message
@@ -2215,12 +2267,13 @@ StartServer(openStartPage := false) {
             EnsurePhpMyAdminConfig()
             WriteNginxConfig(hasIpv6)
             RunNginxTestWithDiagnostics(nginxArgs)
-            IniWrite(currentSig, settingsFile, "Cache", "ConfigSig")
+            SafeIniWrite(currentSig, settingsFile, "Cache", "ConfigSig")
         }
 
-        ; Готуємо стартову сторінку ДО запуску процесів
-        ServerStarted := true
-        BuildStartPage(false, A_TickCount - bootBegin)
+        ; Переконуємося, що стартова сторінка існує до запуску Nginx (без зайвого перезапису)
+        if !FileExist(HomeDir "\index.html") || !FileExist(HomeDir "\sync-trigger.php") {
+            try BuildStartPage(false, 0)
+        }
 
         ; Запускаємо MariaDB (з повним шляхом --defaults-file), PHP пул і Nginx паралельно
         mysqlIniArg := PortableWinPath(MysqlIni)
@@ -2233,7 +2286,7 @@ StartServer(openStartPage := false) {
 
         Run('"' NginxExe '" ' nginxArgs, NginxDir, "Hide", &NginxPID)
 
-        ; Чекаємо лише сокета Nginx + PHP (~60-150 мс) і одразу відкриваємо стартову сторінку
+        ; Чекаємо сокети Nginx + PHP (~60-150 мс)
         waitStart := A_TickCount
         while (A_TickCount - waitStart < 3000) {
             if !IsTcpPortFree(CurPort) && !IsTcpPortFree(PhpWorkers[1].port)
@@ -2264,11 +2317,6 @@ StartServer(openStartPage := false) {
             )
         }
 
-        if openStartPage {
-            portSuffix := CurPort = 80 ? "" : ":" CurPort
-            Run("http://localhost" portSuffix "/")
-        }
-
         if !WaitForMysqlReady(25000, MysqlPID) {
             logPath := LogsDir "\mysql_error.log"
             lastMysqlErr := ReadLastLogLine(logPath)
@@ -2285,34 +2333,54 @@ StartServer(openStartPage := false) {
         if actualMysqlPID
             MysqlPID := actualMysqlPID
 
-        BuildStartPage(false, A_TickCount - bootBegin)
-        UpdateMenu()
-
+        ServerStarted := true
         SetTimer(WatchProcesses, 1000)
-        SetTimer(RefreshRemoteContentBg, -1500)
-
-        notice := L("Локальний сервер запущено за " (A_TickCount - bootBegin) " мс.", "Local server started in " (A_TickCount - bootBegin) " ms.")
-        if CurPort != DefaultHttpPort || MysqlPort != DefaultMysqlPort {
-            notice .= "`n" L(
-                "Порти адаптовано: HTTP=" CurPort ", MariaDB=" MysqlPort,
-                "Adapted ports: HTTP=" CurPort ", MariaDB=" MysqlPort
-            )
-        }
-        TrayTip("UAServer Free", notice, 2)
 
     } catch as err {
         ServerStarted := false
-        WriteStartupLog("STARTUP ERROR: " err.Message)
+        errDetails := FormatStartupError(err)
+        WriteStartupLog("STARTUP ERROR: " errDetails)
 
         StopServer()
-        UpdateMenu()
+        try UpdateMenu()
 
         MsgBox(
-            L("Помилка запуску:`n", "Startup error:`n") . err.Message,
+            L("Помилка запуску:`n", "Startup error:`n") . errDetails,
             "UAServer",
             "Iconx"
         )
+        return
     }
+
+    ; Некритичні кроки після запуску: помилка інтерфейсу або браузера НЕ має зупиняти сервер
+    try BuildStartPage(false, A_TickCount - bootBegin)
+    catch as uiErr {
+        WriteStartupLog("WARN BuildStartPage: " FormatStartupError(uiErr))
+    }
+
+    try UpdateMenu()
+    catch as uiErr {
+        WriteStartupLog("WARN UpdateMenu: " FormatStartupError(uiErr))
+    }
+
+    try SetTimer(RefreshRemoteContentBg, -1500)
+
+    if openStartPage {
+        portSuffix := CurPort = 80 ? "" : ":" CurPort
+        try Run("http://localhost" portSuffix "/")
+        catch as uiErr {
+            WriteStartupLog("WARN OpenBrowser: " FormatStartupError(uiErr))
+        }
+    }
+
+    notice := L("Локальний сервер запущено за " (A_TickCount - bootBegin) " мс.", "Local server started in " (A_TickCount - bootBegin) " ms.")
+    if CurPort != DefaultHttpPort || MysqlPort != DefaultMysqlPort {
+        notice .= "`n" L(
+            "Порти адаптовано: HTTP=" CurPort ", MariaDB=" MysqlPort,
+            "Adapted ports: HTTP=" CurPort ", MariaDB=" MysqlPort
+        )
+    }
+    try TrayTip(notice, "UAServer Free", 1)
 }
 
 ; ============================================================
@@ -2707,7 +2775,7 @@ StartGitHubAutoUpdate(downloadUrl, targetTag) {
         . "    $handler.AllowAutoRedirect = $true`r`n"
         . "    $client = New-Object System.Net.Http.HttpClient($handler)`r`n"
         . "    $client.Timeout = [TimeSpan]::FromMinutes(30)`r`n"
-        . "    $client.DefaultRequestHeaders.UserAgent.ParseAdd('UAServer-AutoUpdater/8.5.6')`r`n"
+        . "    $client.DefaultRequestHeaders.UserAgent.ParseAdd('UAServer-AutoUpdater/8.5.7')`r`n"
         . "    $resp = $client.GetAsync('" psUrl "', [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()`r`n"
         . "    $resp.EnsureSuccessStatusCode()`r`n"
         . "    $total = $resp.Content.Headers.ContentLength`r`n"
@@ -2802,7 +2870,7 @@ PollGitHubUpdate(statusLbl, speedLbl, progBar) {
                     }
 
                     ; Очищуємо кеш конфігурацій перед першим запуском нової версії
-                    IniWrite("", BaseDir "\settings.ini", "Cache", "ConfigSig")
+                    SafeIniWrite("", BaseDir "\settings.ini", "Cache", "ConfigSig")
 
                     newExe := BaseDir "\UAServer.exe.new"
                     curExe := BaseDir "\UAServer.exe"
