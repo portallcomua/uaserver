@@ -129,7 +129,7 @@ StartInstall(*) {
         . "    $handler.AllowAutoRedirect = $true`r`n"
         . "    $client = New-Object System.Net.Http.HttpClient($handler)`r`n"
         . "    $client.Timeout = [TimeSpan]::FromMinutes(30)`r`n"
-        . "    $client.DefaultRequestHeaders.UserAgent.ParseAdd('UAServer-Online-Installer/8.5.7')`r`n"
+        . "    $client.DefaultRequestHeaders.UserAgent.ParseAdd('UAServer-Online-Installer/8.5.8')`r`n"
         . "    $resp = $client.GetAsync('" psUrl "', [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()`r`n"
         . "    $resp.EnsureSuccessStatusCode()`r`n"
         . "    $total = $resp.Content.Headers.ContentLength`r`n"

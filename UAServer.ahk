@@ -3,23 +3,23 @@
 Persistent()
 
 ; ============================================================
-; UAServer Free 8.5.7
+; UAServer Free 8.5.8 (Turbo Edition for WordPress / Joomla / CMS)
 ; Портативний локальний сервер (Nginx + PHP FastCGI Pool + MariaDB + phpMyAdmin)
-; - Миттєвий паралельний запуск із кешуванням конфігів і підтримкою IPv6 [::]
+; - Швидкий старт без WMI й зайвих мережевих запитів
 ; - Меню в треї відкривається лівим кліком (ЛКМ) і правим кліком (ПКМ)
 ; - Розумна синхронізація між локальними серверами (Флешка <-> ПК)
 ; - Автоматичне оновлення з GitHub зі збереженням www та bin\mysql\data
 ; ============================================================
 
 global AppName := "UAServer Free"
-global AppVersion := "8.5.7"
-global AppBuildTag := "v8.5.7.0"
+global AppVersion := "8.5.8"
+global AppBuildTag := "v8.5.8.0"
 global BaseDir := RTrim(A_ScriptDir, "\/")
 
 global DefaultHttpPort := 80
 global DefaultPhpPort := 9000
 global DefaultMysqlPort := 3306
-global PhpWorkerCount := 2
+global PhpWorkerCount := 4
 
 global CurPort := DefaultHttpPort
 global PhpPort := DefaultPhpPort
@@ -39,13 +39,13 @@ global PhpMyAdminDir := BaseDir "\bin\phpmyadmin"
 
 global WwwDir := BaseDir "\www"
 global TmpDir := BaseDir "\tmp"
+global WorkTmpDir := BaseDir "\tmp"
 global LogsDir := BaseDir "\logs"
 global HomeDir := BaseDir "\www\_uaserver-home"
 global CaCertFile := BaseDir "\app\cacert.pem"
 
 global StartDir := BaseDir "\start"
 global StartPage := StartDir "\index.html"
-global StartCache := StartDir "\server-content.html"
 
 global NginxExe := NginxDir "\nginx.exe"
 global PhpExe := PhpDir "\php-cgi.exe"
@@ -58,7 +58,6 @@ global PhpIni := PhpDir "\php.ini"
 global MysqlIni := MysqlDir "\my.ini"
 global MysqlPidFile := LogsDir "\mysqld.pid"
 global SyncTriggerFile := A_Temp "\uaserver_sync_" RegExReplace(BaseDir, "[^A-Za-z0-9]", "_") ".trigger"
-global LegacySyncTriggerFile := TmpDir "\sync.trigger"
 
 global NginxPID := 0
 global PhpWorkers := []
@@ -516,10 +515,10 @@ SetPHP(version) {
 UpdatePaths() {
     global BaseDir, CurPHP
     global NginxDir, PhpDir, MysqlDir, PhpMyAdminDir
-    global WwwDir, TmpDir, LogsDir, HomeDir, CaCertFile
-    global StartDir, StartPage, StartCache
+    global WwwDir, TmpDir, WorkTmpDir, LogsDir, HomeDir, CaCertFile
+    global StartDir, StartPage
     global NginxExe, PhpExe, MysqlExe, MysqlAdminExe, MysqlClientExe
-    global NginxConf, PhpIni, MysqlIni, MysqlPidFile, SyncTriggerFile, LegacySyncTriggerFile
+    global NginxConf, PhpIni, MysqlIni, MysqlPidFile, SyncTriggerFile
 
     NginxDir := BaseDir "\bin\nginx"
 
@@ -533,12 +532,21 @@ UpdatePaths() {
     TmpDir := BaseDir "\tmp"
     LogsDir := BaseDir "\logs"
 
+    WorkTmpDir := TmpDir
+    if IsRemovableDrive() {
+        usbSuffix := RegExReplace(BaseDir, "[^A-Za-z0-9]", "_")
+        if StrLen(usbSuffix) > 20
+            usbSuffix := SubStr(usbSuffix, -20)
+        usbWork := A_Temp "\UAServer_Work_" usbSuffix
+        if !HasNonAscii(PortableIniPath(usbWork))
+            WorkTmpDir := usbWork
+    }
+
     HomeDir := WwwDir "\_uaserver-home"
     CaCertFile := BaseDir "\app\cacert.pem"
 
     StartDir := BaseDir "\start"
     StartPage := StartDir "\index.html"
-    StartCache := StartDir "\server-content.html"
 
     NginxExe := NginxDir "\nginx.exe"
     PhpExe := PhpDir "\php-cgi.exe"
@@ -560,16 +568,19 @@ UpdatePaths() {
     MysqlIni := MysqlDir "\my.ini"
     MysqlPidFile := LogsDir "\mysqld.pid"
     SyncTriggerFile := A_Temp "\uaserver_sync_" RegExReplace(BaseDir, "[^A-Za-z0-9]", "_") ".trigger"
-    LegacySyncTriggerFile := TmpDir "\sync.trigger"
 }
 
 CreateDirs() {
-    global TmpDir, LogsDir, WwwDir, HomeDir
+    global TmpDir, WorkTmpDir, LogsDir, WwwDir, HomeDir
     global NginxDir, StartDir, PhpMyAdminDir
 
     dirs := [
         TmpDir,
-        TmpDir "\session",
+        WorkTmpDir,
+        WorkTmpDir "\session",
+        WorkTmpDir "\nginx_body",
+        WorkTmpDir "\nginx_fcgi",
+        WorkTmpDir "\nginx_proxy",
         LogsDir,
         WwwDir,
         HomeDir,
@@ -593,18 +604,19 @@ CreateDirs() {
 ; ============================================================
 
 WritePhpConfig() {
-    global PhpDir, PhpIni, TmpDir, LogsDir, CaCertFile, CurPHP, MysqlPort
+    global PhpDir, PhpIni, WorkTmpDir, LogsDir, CaCertFile, CurPHP, MysqlPort
 
     if FileExist(PhpIni)
         return RefreshPortablePhpConfig()
 
     extDir := PortableIniPath(PhpDir "\ext")
-    sessionDir := PortableIniPath(TmpDir "\session")
-    tempDir := PortableIniPath(TmpDir)
+    sessionDir := PortableIniPath(WorkTmpDir "\session")
+    tempDir := PortableIniPath(WorkTmpDir)
     errorLog := PortableIniPath(LogsDir "\php_error.log")
 
     isPhp74 := (CurPHP = "7.4")
     gdLine := FileExist(PhpDir "\ext\php_gd2.dll") ? "extension=gd2" : "extension=gd"
+    exifLine := FileExist(PhpDir "\ext\php_exif.dll") ? "extension=exif`n" : ""
     opcacheDll := FileExist(PhpDir "\ext\php_opcache.dll") ? "zend_extension=opcache`n" : ""
     tz := isPhp74 ? "Europe/Kiev" : "Europe/Kyiv"
     errReporting := isPhp74
@@ -630,8 +642,8 @@ WritePhpConfig() {
         . "max_input_time = 1800`n"
         . "max_input_vars = 10000`n"
         . "memory_limit = 1024M`n"
-        . "realpath_cache_size = 4096K`n"
-        . "realpath_cache_ttl = 600`n"
+        . "realpath_cache_size = 8192K`n"
+        . "realpath_cache_ttl = 1800`n"
         . "error_reporting = " errReporting "`n"
         . "display_errors = Off`n"
         . "display_startup_errors = Off`n"
@@ -669,6 +681,7 @@ WritePhpConfig() {
         . "extension=curl`n"
         . gdLine "`n"
         . "extension=mbstring`n"
+        . exifLine
         . "extension=openssl`n"
         . "extension=zip`n"
         . "extension=fileinfo`n"
@@ -677,9 +690,9 @@ WritePhpConfig() {
         . "extension=pdo_mysql`n"
         . "opcache.enable=1`n"
         . "opcache.enable_cli=1`n"
-        . "opcache.memory_consumption=128`n"
+        . "opcache.memory_consumption=192`n"
         . "opcache.interned_strings_buffer=16`n"
-        . "opcache.max_accelerated_files=20000`n"
+        . "opcache.max_accelerated_files=32531`n"
         . "opcache.revalidate_freq=2`n"
         . jitConfig
 
@@ -694,20 +707,21 @@ WritePhpConfig() {
 }
 
 RefreshPortablePhpConfig() {
-    global PhpIni, PhpDir, TmpDir, LogsDir, CaCertFile, CurPHP, MysqlPort
+    global PhpIni, PhpDir, WorkTmpDir, LogsDir, CaCertFile, CurPHP, MysqlPort
 
     try content := FileRead(PhpIni, "UTF-8")
     catch
         return false
 
     extDir := PortableIniPath(PhpDir "\ext")
-    sessionDir := PortableIniPath(TmpDir "\session")
-    tempDir := PortableIniPath(TmpDir)
+    sessionDir := PortableIniPath(WorkTmpDir "\session")
+    tempDir := PortableIniPath(WorkTmpDir)
     errorLog := PortableIniPath(LogsDir "\php_error.log")
     hasCa := FileExist(CaCertFile)
     caPath := hasCa ? PortableIniPath(CaCertFile) : ""
 
     hasGd2 := FileExist(PhpDir "\ext\php_gd2.dll")
+    hasExif := FileExist(PhpDir "\ext\php_exif.dll")
     hasOpcacheDll := FileExist(PhpDir "\ext\php_opcache.dll")
     isPhp74 := (CurPHP = "7.4")
 
@@ -724,7 +738,9 @@ RefreshPortablePhpConfig() {
     foundSslCa := false
     foundOpcacheZend := false
     foundRealpath := false
+    foundRealpathTtl := false
     foundJit := false
+    foundExif := false
 
     for line in lines {
         trimmed := Trim(line)
@@ -748,8 +764,15 @@ RefreshPortablePhpConfig() {
             newLines.Push('mysqli.default_port = ' MysqlPort)
             foundMysqlPort := true
         } else if RegExMatch(trimmed, "i)^realpath_cache_size\s*=") {
-            newLines.Push('realpath_cache_size = 4096K')
+            newLines.Push('realpath_cache_size = 8192K')
             foundRealpath := true
+        } else if RegExMatch(trimmed, "i)^realpath_cache_ttl\s*=") {
+            newLines.Push('realpath_cache_ttl = 1800')
+            foundRealpathTtl := true
+        } else if RegExMatch(trimmed, "i)^opcache\.memory_consumption\s*=") {
+            newLines.Push('opcache.memory_consumption=192')
+        } else if RegExMatch(trimmed, "i)^opcache\.max_accelerated_files\s*=") {
+            newLines.Push('opcache.max_accelerated_files=32531')
         } else if RegExMatch(trimmed, "i)^opcache\.jit\s*=") {
             if !isPhp74 {
                 newLines.Push(trimmed)
@@ -765,6 +788,11 @@ RefreshPortablePhpConfig() {
             newLines.Push("extension=gd2")
         } else if !hasGd2 && RegExMatch(trimmed, "i)^extension\s*=\s*gd2\s*$") {
             newLines.Push("extension=gd")
+        } else if RegExMatch(trimmed, "i)^extension\s*=\s*exif\s*$") {
+            if hasExif {
+                newLines.Push("extension=exif")
+                foundExif := true
+            }
         } else if RegExMatch(trimmed, "i)^zend_extension\s*=\s*(php_)?opcache(\.dll)?\s*$") {
             if hasOpcacheDll {
                 newLines.Push("zend_extension=opcache")
@@ -792,10 +820,12 @@ RefreshPortablePhpConfig() {
         newLines.Push('sys_temp_dir = "' tempDir '"')
     if !foundMysqlPort
         newLines.Push('mysqli.default_port = ' MysqlPort)
-    if !foundRealpath {
-        newLines.Push('realpath_cache_size = 4096K')
-        newLines.Push('realpath_cache_ttl = 600')
-    }
+    if !foundRealpath
+        newLines.Push('realpath_cache_size = 8192K')
+    if !foundRealpathTtl
+        newLines.Push('realpath_cache_ttl = 1800')
+    if hasExif && !foundExif
+        newLines.Push('extension=exif')
     if hasOpcacheDll && !foundOpcacheZend
         newLines.Push('zend_extension=opcache')
     if !isPhp74 && !foundJit {
@@ -846,11 +876,11 @@ OpenPhpIni(*) {
 
 WriteMysqlConfig() {
     global MysqlDir, MysqlIni, MysqlPort, MysqlPidFile
-    global TmpDir, LogsDir
+    global WorkTmpDir, LogsDir
 
     basePath := PortableIniPath(MysqlDir)
     dataPath := PortableIniPath(MysqlDir "\data")
-    tempPath := PortableIniPath(TmpDir)
+    tempPath := PortableIniPath(WorkTmpDir)
     logPath := PortableIniPath(LogsDir "\mysql_error.log")
     pidPath := PortableIniPath(MysqlPidFile)
 
@@ -860,6 +890,21 @@ WriteMysqlConfig() {
         tempPath := "../../../tmp"
         logPath := "../../../logs/mysql_error.log"
         pidPath := "../../../logs/mysqld.pid"
+    }
+
+    isUsb := IsRemovableDrive()
+    poolSize := isUsb ? "64M" : "128M"
+
+    ; Безпечний розмір redo-логу: 16M для нових баз або збереження існуючого розміру ib_logfile0
+    redoLogSize := "16M"
+    existingLog := MysqlDir "\data\ib_logfile0"
+    if FileExist(existingLog) {
+        try {
+            sz := FileGetSize(existingLog)
+            if sz >= 16777216
+                redoLogSize := Round(sz / 1048576) "M"
+        } catch {
+        }
     }
 
     q := Chr(34)
@@ -878,25 +923,40 @@ WriteMysqlConfig() {
         . "tmpdir=" q tempPath q "`n"
         . "pid-file=" q pidPath q "`n"
         . "log_error=" q logPath q "`n"
+        . "skip-log-bin`n"
         . "skip-name-resolve`n"
+        . "skip-host-cache`n"
+        . "skip-external-locking`n"
+        . "max_connect_errors=100000`n"
         . "character-set-server=utf8mb4`n"
         . "collation-server=utf8mb4_unicode_ci`n"
         . "max_connections=100`n"
         . "max_allowed_packet=256M`n"
+        . "local_infile=1`n"
+        . "key_buffer_size=16M`n"
+        . "aria_pagecache_buffer_size=16M`n"
+        . "sort_buffer_size=2M`n"
+        . "join_buffer_size=2M`n"
+        . "read_buffer_size=1M`n"
         . "tmp_table_size=64M`n"
         . "max_heap_table_size=64M`n"
-        . "table_open_cache=800`n"
+        . "table_open_cache=1200`n"
+        . "table_definition_cache=800`n"
         . "thread_cache_size=16`n"
+        . "query_cache_type=1`n"
+        . "query_cache_size=32M`n"
+        . "query_cache_limit=2M`n"
         . "default_storage_engine=InnoDB`n"
-        . "innodb_buffer_pool_size=128M`n"
-        . "innodb_log_buffer_size=16M`n"
-        . "innodb_flush_log_at_trx_commit=2`n"
+        . "innodb_buffer_pool_size=" poolSize "`n"
+        . "innodb_log_file_size=" redoLogSize "`n"
+        . "innodb_log_buffer_size=8M`n"
+        . "innodb_flush_log_at_trx_commit=0`n"
         . "innodb_doublewrite=0`n"
+        . "innodb_stats_on_metadata=OFF`n"
         . "innodb_lock_wait_timeout=50`n"
         . "innodb_buffer_pool_load_at_startup=OFF`n"
         . "innodb_buffer_pool_dump_at_shutdown=OFF`n"
         . "performance_schema=OFF`n"
-        . "skip-external-locking`n"
         . "explicit_defaults_for_timestamp=true`n"
         . "sql_mode=NO_ENGINE_SUBSTITUTION`n"
 
@@ -968,7 +1028,7 @@ UseRelativeNginxPaths() {
 }
 
 WriteNginxConfig(enableIpv6 := false) {
-    global NginxDir, WwwDir, LogsDir, PhpMyAdminDir
+    global NginxDir, WwwDir, LogsDir, PhpMyAdminDir, WorkTmpDir
     global NginxConf, CurPort, PhpWorkers
 
     useRel := UseRelativeNginxPaths()
@@ -979,6 +1039,15 @@ WriteNginxConfig(enableIpv6 := false) {
     rootPath := useRel ? "../../www" : PortableIniPath(WwwDir)
     pmaPath := useRel ? "../phpmyadmin" : PortableIniPath(PhpMyAdminDir)
     pidPath := useRel ? "logs/nginx.pid" : PortableIniPath(NginxDir "\logs\nginx.pid")
+
+    bodyTmp := PortableIniPath(WorkTmpDir "\nginx_body")
+    fcgiTmp := PortableIniPath(WorkTmpDir "\nginx_fcgi")
+    proxyTmp := PortableIniPath(WorkTmpDir "\nginx_proxy")
+    if HasNonAscii(bodyTmp) || HasNonAscii(fcgiTmp) || HasNonAscii(proxyTmp) {
+        bodyTmp := "temp/client_body_temp"
+        fcgiTmp := "temp/fastcgi_temp"
+        proxyTmp := "temp/proxy_temp"
+    }
 
     upstreamServers := ""
     for worker in PhpWorkers
@@ -1009,14 +1078,12 @@ WriteNginxConfig(enableIpv6 := false) {
         . "    client_body_timeout 1800;`n"
         . "    send_timeout 1800;`n"
         . "    access_log off;`n"
-        . "    open_file_cache max=2000 inactive=20s;`n"
-        . "    open_file_cache_valid 30s;`n"
-        . "    open_file_cache_min_uses 2;`n"
-        . "`n"
-        . "    gzip on;`n"
-        . "    gzip_comp_level 4;`n"
-        . "    gzip_min_length 1024;`n"
-        . "    gzip_types text/plain text/css application/json application/javascript text/xml application/xml text/javascript image/svg+xml;`n"
+        . "    log_not_found off;`n"
+        . "    open_file_cache off;`n"
+        . "    gzip off;`n"
+        . "    client_body_temp_path " q bodyTmp q ";`n"
+        . "    fastcgi_temp_path " q fcgiTmp q ";`n"
+        . "    proxy_temp_path " q proxyTmp q ";`n"
         . "`n"
         . "    upstream php_upstream {`n"
         . "        least_conn;`n"
@@ -1047,6 +1114,8 @@ WriteNginxConfig(enableIpv6 := false) {
         . "        location ~* ^/phpmyadmin/(.+\.php)$ {`n"
         . "            alias " q pmaPath "/$1" q ";`n"
         . "            fastcgi_pass php_upstream;`n"
+        . "            fastcgi_next_upstream error timeout;`n"
+        . "            fastcgi_connect_timeout 5s;`n"
         . "            fastcgi_index index.php;`n"
         . "            include " q fastcgiPath q ";`n"
         . "            fastcgi_param SCRIPT_FILENAME $request_filename;`n"
@@ -1059,6 +1128,8 @@ WriteNginxConfig(enableIpv6 := false) {
         . "        location ~ \.php$ {`n"
         . "            try_files $uri =404;`n"
         . "            fastcgi_pass php_upstream;`n"
+        . "            fastcgi_next_upstream error timeout;`n"
+        . "            fastcgi_connect_timeout 5s;`n"
         . "            fastcgi_index index.php;`n"
         . "            include " q fastcgiPath q ";`n"
         . "            fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;`n"
@@ -1211,24 +1282,26 @@ ReadLastLogLine(logPath) {
 }
 
 CleanupStaleTempFiles() {
-    global TmpDir, MysqlPidFile, SyncTriggerFile, LegacySyncTriggerFile
+    global TmpDir, WorkTmpDir, MysqlPidFile, SyncTriggerFile
 
-    try {
-        loop files TmpDir "\ib*.tmp"
-            FileDelete(A_LoopFileFullPath)
-    } catch {
+    for dir in [TmpDir, WorkTmpDir] {
+        if DirExist(dir) {
+            try {
+                loop files dir "\ib*.tmp"
+                    FileDelete(A_LoopFileFullPath)
+            } catch {
+            }
+        }
     }
 
     if FileExist(MysqlPidFile)
         try FileDelete(MysqlPidFile)
     if FileExist(SyncTriggerFile)
         try FileDelete(SyncTriggerFile)
-    if FileExist(LegacySyncTriggerFile)
-        try FileDelete(LegacySyncTriggerFile)
 }
 
 ; ============================================================
-; ПОШУК ПРОЦЕСІВ САМЕ ЦЬОГО UASERVER
+; ПОШУК ПРОЦЕСІВ САМЕ ЦЬОГО UASERVER (WIN32 API БЕЗ WMI)
 ; ============================================================
 
 FindProcessesByDir(exeNames, folderPath) {
@@ -1237,31 +1310,51 @@ FindProcessesByDir(exeNames, folderPath) {
     if normFolder = ""
         return matches
 
-    nameFilter := ""
-    for index, name in exeNames {
-        if index > 1
-            nameFilter .= " OR "
-        nameFilter .= "Name='" name "'"
-    }
+    targetNames := Map()
+    for name in exeNames
+        targetNames[StrLower(name)] := true
+
+    hSnap := DllCall("CreateToolhelp32Snapshot", "uint", 2, "uint", 0, "ptr")
+    if hSnap = -1 || hSnap = 0
+        return matches
 
     try {
-        wmi := ComObjGet("winmgmts:\\.\root\cimv2")
-        processes := wmi.ExecQuery(
-            "SELECT ProcessId, Name, ExecutablePath FROM Win32_Process WHERE " nameFilter
-        )
+        peSize := (A_PtrSize = 8) ? 568 : 556
+        nameOffset := (A_PtrSize = 8) ? 44 : 36
+        pe := Buffer(peSize, 0)
+        NumPut("uint", peSize, pe, 0)
 
-        for process in processes {
-            actualPath := ""
-            try actualPath := process.ExecutablePath
-            if actualPath = ""
-                continue
+        if !DllCall("Process32FirstW", "ptr", hSnap, "ptr", pe, "int")
+            return matches
 
-            normActual := NormalizeComparePath(actualPath)
-            if SubStr(normActual, 1, StrLen(normFolder) + 1) = normFolder "\" {
-                matches.Push({pid: process.ProcessId, path: normActual, name: process.Name})
+        folderPrefix := normFolder "\"
+        prefixLen := StrLen(folderPrefix)
+        pathBuf := Buffer(2048, 0)
+
+        loop {
+            exeName := StrGet(pe.Ptr + nameOffset, "UTF-16")
+            if targetNames.Has(StrLower(exeName)) {
+                pid := NumGet(pe, 8, "uint")
+                if pid > 0 {
+                    hProc := DllCall("OpenProcess", "uint", 0x1000, "int", 0, "uint", pid, "ptr")
+                    if hProc {
+                        chars := 1024
+                        ok := DllCall("QueryFullProcessImageNameW", "ptr", hProc, "uint", 0, "ptr", pathBuf, "uint*", &chars, "int")
+                        DllCall("CloseHandle", "ptr", hProc)
+                        if ok && chars > 0 {
+                            actualPath := StrGet(pathBuf, chars, "UTF-16")
+                            normActual := NormalizeComparePath(actualPath)
+                            if SubStr(normActual, 1, prefixLen) = folderPrefix
+                                matches.Push({pid: pid, path: normActual, name: exeName})
+                        }
+                    }
+                }
             }
+            if !DllCall("Process32NextW", "ptr", hSnap, "ptr", pe, "int")
+                break
         }
-    } catch {
+    } finally {
+        DllCall("CloseHandle", "ptr", hSnap)
     }
 
     return matches
@@ -1293,11 +1386,47 @@ FindLocalMysqlPID() {
 }
 
 ; ============================================================
-; MYSQL: ШВИДКА ПЕРЕВІРКА ГОТОВНОСТІ
+; MYSQL: МИТТЄВА ПЕРЕВІРКА ГОТОВНОСТІ ЧЕРЕЗ WINSOCK2 (< 1 МС)
 ; ============================================================
 
+TestMysqlHandshake(port) {
+    wsaData := Buffer(512, 0)
+    if DllCall("ws2_32\WSAStartup", "ushort", 0x0202, "ptr", wsaData, "int") != 0
+        return false
+
+    ready := false
+    sock := -1
+    try {
+        sock := DllCall("ws2_32\socket", "int", 2, "int", 1, "int", 6, "ptr")
+        if sock != -1 {
+            tv := Buffer(4, 0)
+            NumPut("uint", 350, tv, 0)
+            DllCall("ws2_32\setsockopt", "ptr", sock, "int", 0xFFFF, "int", 0x1006, "ptr", tv, "int", 4)
+            DllCall("ws2_32\setsockopt", "ptr", sock, "int", 0xFFFF, "int", 0x1005, "ptr", tv, "int", 4)
+
+            addr4 := Buffer(16, 0)
+            NumPut("ushort", 2, addr4, 0)
+            portNet := ((port & 0xFF) << 8) | ((port >> 8) & 0xFF)
+            NumPut("ushort", portNet, addr4, 2)
+            NumPut("uint", 0x0100007F, addr4, 4)
+
+            if DllCall("ws2_32\connect", "ptr", sock, "ptr", addr4, "int", 16, "int") = 0 {
+                recvBuf := Buffer(64, 0)
+                n := DllCall("ws2_32\recv", "ptr", sock, "ptr", recvBuf, "int", 64, "int", 0, "int")
+                if n >= 5 && NumGet(recvBuf, 4, "uchar") = 10
+                    ready := true
+            }
+        }
+    } finally {
+        if sock != -1
+            DllCall("ws2_32\closesocket", "ptr", sock)
+        DllCall("ws2_32\WSACleanup")
+    }
+    return ready
+}
+
 WaitForMysqlReady(timeoutMs := 25000, expectedPid := 0) {
-    global MysqlPort, MysqlClientExe
+    global MysqlPort
 
     startedAt := A_TickCount
 
@@ -1306,20 +1435,11 @@ WaitForMysqlReady(timeoutMs := 25000, expectedPid := 0) {
             return false
 
         if !IsTcpPortFree(MysqlPort) {
-            if !FileExist(MysqlClientExe)
+            if TestMysqlHandshake(MysqlPort)
                 return true
-
-            command := '"' MysqlClientExe '" --no-defaults --protocol=tcp --connect-timeout=2'
-                . ' -u root -h 127.0.0.1 -P ' MysqlPort
-                . ' -N -s -e "SELECT 1"'
-            try {
-                if RunWait(command, A_ScriptDir, "Hide") = 0
-                    return true
-            } catch {
-            }
         }
 
-        Sleep(50)
+        Sleep(30)
     }
 
     return false
@@ -1393,88 +1513,7 @@ GetSiteList() {
 }
 
 ; ============================================================
-; КОНТЕНТ САЙТУ UASERVER + ФОНОВЕ ОНОВЛЕННЯ
-; ============================================================
-
-DownloadServerContent() {
-    global AppVersion, StartCache
-
-    url := "https://uaserver.pp.ua/server"
-
-    try {
-        request := ComObject("WinHttp.WinHttpRequest.5.1")
-        request.SetTimeouts(1500, 1500, 3000, 3000)
-        request.Open("GET", url, false)
-        request.SetRequestHeader("User-Agent", "UAServer-Free/" AppVersion)
-        request.Send()
-
-        if request.Status = 200 {
-            page := request.ResponseText
-            fragment := ""
-
-            if RegExMatch(page, 'is)<article\b[^>]*>(.*?)</article>', &articleMatch) {
-                article := articleMatch[1]
-
-                if RegExMatch(
-                    article,
-                    'is)<div\b[^>]*class="[^"]*\bentry-content\b[^"]*"[^>]*>(.*)',
-                    &contentMatch
-                ) {
-                    fragment := contentMatch[1]
-                } else {
-                    fragment := article
-                }
-            }
-
-            if fragment = "" {
-                if RegExMatch(page, 'is)<main\b[^>]*>(.*?)</main>', &mainMatch)
-                    fragment := mainMatch[1]
-            }
-
-            if fragment != "" {
-                fragment := RegExReplace(fragment, "is)<script\b[^>]*>.*?</script>", "")
-                fragment := RegExReplace(fragment, "is)<style\b[^>]*>.*?</style>", "")
-                fragment := RegExReplace(fragment, "is)<nav\b[^>]*>.*?</nav>", "")
-                fragment := RegExReplace(fragment, "is)<header\b[^>]*>.*?</header>", "")
-                fragment := RegExReplace(fragment, "is)<footer\b[^>]*>.*?</footer>", "")
-                fragment := RegExReplace(fragment, "is)<form\b[^>]*>.*?</form>", "")
-
-                fragment := RegExReplace(
-                    fragment,
-                    'i)(src|href)="/',
-                    '$1="https://uaserver.pp.ua/'
-                )
-
-                try WriteTextFile(StartCache, fragment)
-                return fragment
-            }
-        }
-    } catch {
-    }
-
-    if FileExist(StartCache) {
-        try return FileRead(StartCache, "UTF-8")
-    }
-
-    return ""
-}
-
-RefreshRemoteContentBg(*) {
-    global StartCache
-    oldCache := ""
-
-    if FileExist(StartCache) {
-        try oldCache := FileRead(StartCache, "UTF-8")
-    }
-
-    newContent := DownloadServerContent()
-    if newContent != "" && newContent != oldCache {
-        try BuildStartPage(false)
-    }
-}
-
-; ============================================================
-; СТАРТОВА СТОРІНКА + ТРИГЕР СИНХРОНІЗАЦІЇ + ЛІЧИЛЬНИК ШВИДКОСТІ
+; СТАРТОВА СТОРІНКА + ТРИГЕР СИНХРОНІЗАЦІЇ (БЕЗ ЗАЙВИХ HTTP-ЗАПИТІВ)
 ; ============================================================
 
 EnsureHomeSyncBridge() {
@@ -1492,47 +1531,17 @@ EnsureHomeSyncBridge() {
 BuildStartPage(fetchRemote := false, startupMs := 0) {
     global HomeDir, Language, AppVersion, AppBuildTag
     global CurPHP, ServerStarted, CurPort, MysqlPort
-    global StartDir, StartCache
 
     EnsureHomeSyncBridge()
 
     pagePath := HomeDir "\index.html"
-    remoteContent := ""
-
-    if fetchRemote {
-        remoteContent := DownloadServerContent()
-    } else if FileExist(StartCache) {
-        try remoteContent := FileRead(StartCache, "UTF-8")
-    }
-
-    if remoteContent = "" {
-        localStart := StartDir "\index.html"
-
-        if FileExist(localStart) {
-            try {
-                localHtml := FileRead(localStart, "UTF-8")
-
-                if RegExMatch(localHtml, "is)<body[^>]*>(.*?)</body>", &localMatch)
-                    remoteContent := localMatch[1]
-                else
-                    remoteContent := localHtml
-            }
-        }
-    }
-
-    if remoteContent = "" {
-        remoteContent := Language = "uk"
-            ? "<h2>Вітаємо в UAServer Free!</h2><p>Локальний сервер працює автономно.</p>"
-            : "<h2>Welcome to UAServer Free!</h2><p>The local server works offline.</p>"
-    }
-
     sites := GetSiteList()
     siteHtml := ""
 
     if sites.Length = 0 {
         siteHtml := Language = "uk"
-            ? "<p class='empty'>Поки що немає встановлених сайтів.</p>"
-            : "<p class='empty'>No websites installed yet.</p>"
+            ? "<p class='empty'>Поки що немає встановлених сайтів. Помістіть папку сайту (наприклад WordPress чи Joomla) у каталог <b>www\\</b>.</p>"
+            : "<p class='empty'>No websites installed yet. Put your site folder (e.g. WordPress or Joomla) into <b>www\\</b>.</p>"
     } else {
         for site in sites {
             safeName := HtmlEscape(site.name)
@@ -1562,11 +1571,10 @@ BuildStartPage(fetchRemote := false, startupMs := 0) {
     pageTitle := L("UAServer — локальний сервер", "UAServer — Local Server")
     headerTitle := L("Локальний сервер працює!", "Your local server is running!")
     headerSubtitle := L(
-        "Середовище для розробки та тестування сайтів",
-        "Your website development and testing environment"
+        "Оптимізовано для WordPress, Joomla, OpenCart та PHP-сайтів",
+        "Optimized for WordPress, Joomla, OpenCart and PHP sites"
     )
 
-    contentTitle := L("Новини, повідомлення та пропозиції", "News, announcements and offers")
     sitesTitle := L("Мої локальні сайти", "My local websites")
 
     serverLabel := ServerStarted
@@ -1575,7 +1583,7 @@ BuildStartPage(fetchRemote := false, startupMs := 0) {
 
     syncBtnLabel := L("🔁 Синхронізувати сервери", "🔁 Sync servers")
     syncNotice := L("Вікно синхронізації відкрито на робочому столі.", "Sync window opened on your desktop.")
-    speedLabel := L("⚡ Відповідь сервера:", "⚡ Server response:")
+    speedLabel := L("⚡ Відповідь:", "⚡ Response:")
     startupLabel := startupMs > 0 ? L(" · Старт: " startupMs " мс", " · Startup: " startupMs " ms") : ""
 
     html := "<!DOCTYPE html>`n"
@@ -1587,48 +1595,40 @@ BuildStartPage(fetchRemote := false, startupMs := 0) {
         . "<style>`n"
         . "*{box-sizing:border-box}`n"
         . "body{margin:0;background:#f2f5fa;color:#1e293b;font-family:Segoe UI,Arial,sans-serif}`n"
-        . ".top{background:linear-gradient(120deg,#102b4e,#155b91);color:#fff;padding:30px 20px}`n"
-        . ".wrap{max-width:1120px;margin:auto}`n"
+        . ".top{background:linear-gradient(120deg,#102b4e,#155b91);color:#fff;padding:26px 20px}`n"
+        . ".wrap{max-width:1080px;margin:auto}`n"
         . ".brand{display:flex;align-items:center;justify-content:space-between;gap:15px;flex-wrap:wrap}`n"
-        . ".brand-name{font-size:22px;font-weight:700;letter-spacing:.3px}`n"
+        . ".brand-name{font-size:21px;font-weight:700;letter-spacing:.3px}`n"
         . ".version{font-size:12px;color:#c7def2}`n"
         . ".badge-group{display:flex;align-items:center;gap:10px;flex-wrap:wrap}`n"
         . ".speed-pill{font-size:12px;font-weight:600;padding:7px 12px;border-radius:30px;background:rgba(255,255,255,.14);color:#e2f1ff}`n"
         . ".badge{font-size:11px;font-weight:700;letter-spacing:1px;padding:8px 13px;border-radius:30px;background:#176b55;color:#fff}`n"
         . ".badge.offline{background:#a33a3a}`n"
-        . "h1{font-size:30px;margin:28px 0 8px;font-weight:700}`n"
-        . ".subtitle{color:#d2e3f2;font-size:15px;margin:0}`n"
-        . ".main{max-width:1120px;margin:25px auto;padding:0 18px}`n"
-        . ".grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:15px}`n"
-        . ".card{background:#fff;border:1px solid #e4eaf1;border-radius:13px;padding:19px;box-shadow:0 3px 12px rgba(20,45,75,.04)}`n"
+        . "h1{font-size:28px;margin:22px 0 6px;font-weight:700}`n"
+        . ".subtitle{color:#d2e3f2;font-size:14px;margin:0}`n"
+        . ".main{max-width:1080px;margin:22px auto;padding:0 18px}`n"
+        . ".grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}`n"
+        . ".card{background:#fff;border:1px solid #e4eaf1;border-radius:12px;padding:17px;box-shadow:0 3px 10px rgba(20,45,75,.04)}`n"
         . ".card-head{display:flex;align-items:center;gap:11px;font-weight:700;font-size:15px}`n"
-        . ".ico{width:38px;height:38px;display:flex;align-items:center;justify-content:center;border-radius:10px;background:#eaf3fc;font-size:19px}`n"
-        . ".state{margin:12px 0 0 49px;color:#16815c;font-size:13px;font-weight:600}`n"
+        . ".ico{width:36px;height:36px;display:flex;align-items:center;justify-content:center;border-radius:9px;background:#eaf3fc;font-size:18px}`n"
+        . ".state{margin:10px 0 0 47px;color:#16815c;font-size:13px;font-weight:600}`n"
         . ".state.offline{color:#b45353}`n"
-        . ".section{margin-top:24px}`n"
-        . ".section-title{font-size:19px;font-weight:700;margin:0 0 14px}`n"
+        . ".section{margin-top:22px}`n"
+        . ".section-title{font-size:18px;font-weight:700;margin:0 0 12px}`n"
         . ".sites{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}`n"
-        . ".site-item{display:flex;align-items:center;gap:12px;text-decoration:none;color:#26384c;background:#fff;border:1px solid #e4eaf1;padding:14px;border-radius:10px;transition:.15s}`n"
+        . ".site-item{display:flex;align-items:center;gap:12px;text-decoration:none;color:#26384c;background:#fff;border:1px solid #e4eaf1;padding:13px 15px;border-radius:10px;transition:.12s}`n"
         . ".site-item:hover{border-color:#4b91c9;background:#f8fbff}`n"
         . ".site-icon{font-size:18px}`n"
         . ".site-arrow{margin-left:auto;color:#3982bd}`n"
-        . ".empty{color:#64748b;font-size:14px}`n"
-        . ".content{background:#fff;border:1px solid #e4eaf1;border-radius:13px;padding:22px;overflow:hidden;line-height:1.65}`n"
-        . ".content img{max-width:100%;height:auto;border-radius:9px}`n"
-        . ".content iframe{max-width:100%}`n"
-        . ".content a{color:#1769aa}`n"
-        . ".content h1,.content h2,.content h3{color:#193c60;margin-top:15px}`n"
-        . ".content p{margin:10px 0}`n"
-        . ".content table{max-width:100%;border-collapse:collapse}`n"
-        . ".content td,.content th{padding:8px;border:1px solid #e2e8f0}`n"
-        . ".quick{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:19px}`n"
-        . ".quick a,.quick button{display:inline-block;padding:11px 16px;background:#1769aa;color:#fff;border:none;border-radius:8px;text-decoration:none;font-size:13px;font-weight:600;cursor:pointer;font-family:inherit}`n"
+        . ".empty{color:#64748b;font-size:14px;background:#fff;border:1px solid #e4eaf1;border-radius:10px;padding:16px;margin:0}`n"
+        . ".quick{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:18px}`n"
+        . ".quick a,.quick button{display:inline-block;padding:10px 16px;background:#1769aa;color:#fff;border:none;border-radius:8px;text-decoration:none;font-size:13px;font-weight:600;cursor:pointer;font-family:inherit}`n"
         . ".quick a:hover,.quick button:hover{background:#105486}`n"
         . ".quick .sync-btn{background:#156d53}`n"
         . ".quick .sync-btn:hover{background:#0f543f}`n"
         . ".sync-msg{font-size:13px;color:#156d53;font-weight:600}`n"
-        . "footer{text-align:center;color:#8492a5;font-size:12px;padding:28px 15px}`n"
-        . "@media(max-width:700px){h1{font-size:24px}.grid{grid-template-columns:1fr}.sites{grid-template-columns:1fr}.top{padding:24px 18px}.content{padding:15px}}`n"
+        . "footer{text-align:center;color:#8492a5;font-size:12px;padding:24px 15px}`n"
+        . "@media(max-width:700px){h1{font-size:22px}.grid{grid-template-columns:1fr}.sites{grid-template-columns:1fr}.top{padding:22px 16px}}`n"
         . "</style>`n"
         . "</head>`n"
         . "<body>`n"
@@ -1649,7 +1649,7 @@ BuildStartPage(fetchRemote := false, startupMs := 0) {
         . "<div class='card'><div class='card-head'><span class='ico'>🌐</span>Nginx</div>"
         . "<div class='state " (ServerStarted ? "" : "offline") "'>" nginxStatus "</div></div>`n"
         . "<div class='card'><div class='card-head'><span class='ico'>⚙️</span>" phpStatus "</div>"
-        . "<div class='state " (ServerStarted ? "" : "offline") "'>" (ServerStarted ? L("FastCGI пул + JIT активні", "FastCGI pool + JIT active") : L("Зупинено", "Stopped")) "</div></div>`n"
+        . "<div class='state " (ServerStarted ? "" : "offline") "'>" (ServerStarted ? L("4 FastCGI workers + OPcache", "4 FastCGI workers + OPcache") : L("Зупинено", "Stopped")) "</div></div>`n"
         . "<div class='card'><div class='card-head'><span class='ico'>🗄️</span>MariaDB</div>"
         . "<div class='state " (ServerStarted ? "" : "offline") "'>" mysqlStatus "</div></div>`n"
         . "</div>`n"
@@ -1661,10 +1661,8 @@ BuildStartPage(fetchRemote := false, startupMs := 0) {
         . "</div>`n"
         . "<section class='section'><h2 class='section-title'>" sitesTitle "</h2>`n"
         . "<div class='sites'>" siteHtml "</div></section>`n"
-        . "<section class='section'><h2 class='section-title'>" contentTitle "</h2>`n"
-        . "<div class='content'>" remoteContent "</div></section>`n"
         . "</main>`n"
-        . "<footer>UAServer Free " AppVersion " · " L("Портативний локальний сервер", "Portable local server") "</footer>`n"
+        . "<footer>UAServer Free " AppVersion " · 127.0.0.1:" MysqlPort " (root, " L("без пароля", "no password") ")</footer>`n"
         . "<script>"
         . "function openSync(){fetch('/_uaserver-home/sync-trigger.php',{method:'POST'}).then(()=>{document.getElementById('sync-msg').textContent='" syncNotice "';}).catch(()=>{});}"
         . "window.addEventListener('load',function(){setTimeout(function(){var nav=performance.getEntriesByType('navigation')[0];if(nav){var ttfb=Math.max(1,Math.round(nav.responseStart-nav.requestStart));var load=Math.max(1,Math.round(nav.domContentLoadedEventEnd-nav.startTime));document.getElementById('speed-meter').textContent='" speedLabel " '+ttfb+' мс (DOM '+load+' мс)';}},20);});"
@@ -2110,13 +2108,10 @@ StartPhpWorkerOnPort(port) {
 }
 
 WatchProcesses(*) {
-    global ServerStarted, IsStopping, PhpWorkers, SyncTriggerFile, LegacySyncTriggerFile
+    global ServerStarted, IsStopping, PhpWorkers, SyncTriggerFile
 
     if FileExist(SyncTriggerFile) {
         try FileDelete(SyncTriggerFile)
-        ShowSyncWindow()
-    } else if FileExist(LegacySyncTriggerFile) {
-        try FileDelete(LegacySyncTriggerFile)
         ShowSyncWindow()
     }
 
@@ -2205,16 +2200,19 @@ StartServer(openStartPage := false) {
     global NginxDir, PhpDir, MysqlDir, PhpMyAdminDir
     global NginxConf, PhpIni, MysqlIni, CaCertFile
     global NginxPID, PhpWorkers, MysqlPID
-    global ServerStarted, BaseDir, LogsDir, CurPHP
+    global ServerStarted, BaseDir, LogsDir, CurPHP, WorkTmpDir
     global CurPort, MysqlPort, DefaultHttpPort, DefaultMysqlPort
 
     bootBegin := A_TickCount
 
-    if !StopServer()
-        return
+    if ServerStarted || NginxPID || MysqlPID || PhpWorkers.Length > 0
+        || FileExist(NginxDir "\logs\nginx.pid") || FileExist(LogsDir "\mysqld.pid")
+        || !IsTcpPortFree(DefaultHttpPort) || !IsTcpPortFree(DefaultMysqlPort) {
+        if !StopServer()
+            return
+    }
 
     UpdatePaths()
-    CreateDirs()
 
     missing := ""
     if !FileExist(NginxExe)
@@ -2239,7 +2237,6 @@ StartServer(openStartPage := false) {
 
     try {
         ResolveRuntimePorts()
-        CleanupStaleTempFiles()
 
         settingsFile := BaseDir "\settings.ini"
         hasIpv6 := IsIpv6Available()
@@ -2248,7 +2245,7 @@ StartServer(openStartPage := false) {
         for w in PhpWorkers
             workersSig .= (workersSig != "" ? "," : "") . w.port
 
-        currentSig := BaseDir "|" CurPHP "|" CurPort "|" MysqlPort "|" workersSig "|" (FileExist(CaCertFile) ? "1" : "0") "|" (hasIpv6 ? "1" : "0")
+        currentSig := BaseDir "|" WorkTmpDir "|" CurPHP "|" CurPort "|" MysqlPort "|" workersSig "|" (FileExist(CaCertFile) ? "1" : "0") "|" (hasIpv6 ? "1" : "0")
         savedSig := IniRead(settingsFile, "Cache", "ConfigSig", "")
 
         configsReady := (savedSig = currentSig)
@@ -2256,11 +2253,17 @@ StartServer(openStartPage := false) {
             && FileExist(MysqlIni)
             && FileExist(NginxConf)
             && DirExist(MysqlDir "\data\mysql")
+            && DirExist(WorkTmpDir "\session")
+            && DirExist(LogsDir)
 
+        if !configsReady
+            CreateDirs()
+
+        CleanupStaleTempFiles()
         nginxArgs := GetNginxCliArgs()
 
         if !configsReady {
-            WriteStartupLog("=== Regenerating configs. BaseDir=" BaseDir " ===")
+            WriteStartupLog("=== Regenerating configs. BaseDir=" BaseDir " WorkTmp=" WorkTmpDir " ===")
             WritePhpConfig()
             WriteMysqlConfig()
             EnsureMysqlData()
@@ -2270,7 +2273,7 @@ StartServer(openStartPage := false) {
             SafeIniWrite(currentSig, settingsFile, "Cache", "ConfigSig")
         }
 
-        ; Переконуємося, що стартова сторінка існує до запуску Nginx (без зайвого перезапису)
+        ; Переконуємося, що стартова сторінка існує до запуску Nginx
         if !FileExist(HomeDir "\index.html") || !FileExist(HomeDir "\sync-trigger.php") {
             try BuildStartPage(false, 0)
         }
@@ -2286,12 +2289,12 @@ StartServer(openStartPage := false) {
 
         Run('"' NginxExe '" ' nginxArgs, NginxDir, "Hide", &NginxPID)
 
-        ; Чекаємо сокети Nginx + PHP (~60-150 мс)
+        ; Чекаємо сокети Nginx + PHP (~30-100 мс)
         waitStart := A_TickCount
         while (A_TickCount - waitStart < 3000) {
             if !IsTcpPortFree(CurPort) && !IsTcpPortFree(PhpWorkers[1].port)
                 break
-            Sleep(25)
+            Sleep(20)
         }
 
         if IsTcpPortFree(CurPort) {
@@ -2334,7 +2337,7 @@ StartServer(openStartPage := false) {
             MysqlPID := actualMysqlPID
 
         ServerStarted := true
-        SetTimer(WatchProcesses, 1000)
+        SetTimer(WatchProcesses, 2000)
 
     } catch as err {
         ServerStarted := false
@@ -2363,8 +2366,6 @@ StartServer(openStartPage := false) {
         WriteStartupLog("WARN UpdateMenu: " FormatStartupError(uiErr))
     }
 
-    try SetTimer(RefreshRemoteContentBg, -1500)
-
     if openStartPage {
         portSuffix := CurPort = 80 ? "" : ":" CurPort
         try Run("http://localhost" portSuffix "/")
@@ -2392,7 +2393,7 @@ StopServer(*) {
     global MysqlAdminExe, MysqlDir, MysqlPort, MysqlPidFile
     global NginxPID, PhpWorkers, MysqlPID
     global DefaultHttpPort, DefaultPhpPort, DefaultMysqlPort
-    global ServerStarted, IsStopping, CurPort
+    global ServerStarted, IsStopping, CurPort, TmpDir, WorkTmpDir
 
     if IsStopping
         return true
@@ -2472,6 +2473,9 @@ StopServer(*) {
         }
 
         ServerStarted := false
+
+        if !stopFailed && WorkTmpDir != "" && WorkTmpDir != TmpDir && DirExist(WorkTmpDir)
+            try DirDelete(WorkTmpDir, true)
 
     } finally {
         IsStopping := false
@@ -2775,7 +2779,7 @@ StartGitHubAutoUpdate(downloadUrl, targetTag) {
         . "    $handler.AllowAutoRedirect = $true`r`n"
         . "    $client = New-Object System.Net.Http.HttpClient($handler)`r`n"
         . "    $client.Timeout = [TimeSpan]::FromMinutes(30)`r`n"
-        . "    $client.DefaultRequestHeaders.UserAgent.ParseAdd('UAServer-AutoUpdater/8.5.7')`r`n"
+        . "    $client.DefaultRequestHeaders.UserAgent.ParseAdd('UAServer-AutoUpdater/8.5.8')`r`n"
         . "    $resp = $client.GetAsync('" psUrl "', [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()`r`n"
         . "    $resp.EnsureSuccessStatusCode()`r`n"
         . "    $total = $resp.Content.Headers.ContentLength`r`n"
@@ -2964,7 +2968,6 @@ ExitUAServer(*) {
 LoadSettings()
 
 UpdatePaths()
-CreateDirs()
 CreateDesktopShortcut(false)
 
 iconPath := BaseDir "\logo.ico"
@@ -2975,5 +2978,3 @@ if FileExist(iconPath)
 UpdateMenu()
 
 StartServer(true)
-
-SetTimer(() => CheckForUpdates(true), -4000)
