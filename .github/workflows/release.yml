@@ -5,7 +5,6 @@ on:
     branches: [main]
     paths:
       - 'UAServer.ahk'
-      - 'app/**'
       - 'start/**'
       - 'installer/**'
       - 'logo.ico'
@@ -45,6 +44,9 @@ jobs:
           Invoke-WebRequest 'https://windows.php.net/downloads/releases/archives/php-7.4.33-nts-Win32-vc15-x64.zip' -OutFile "$tmp\php74.zip"
           Expand-Archive "$tmp\php85.zip" "$env:STAGE\bin\php85" -Force
           Expand-Archive "$tmp\php74.zip" "$env:STAGE\bin\php74" -Force
+          foreach ($phpDir in @("$env:STAGE\bin\php85", "$env:STAGE\bin\php74")) {
+            Remove-Item "$phpDir\dev", "$phpDir\extras", "$phpDir\phpdbg.exe", "$phpDir\*.pdb", "$phpDir\*.txt" -Recurse -Force -ErrorAction SilentlyContinue
+          }
           if (!(Test-Path "$env:STAGE\bin\php85\php-cgi.exe")) { throw 'PHP 8.5 package is incomplete.' }
           if (!(Test-Path "$env:STAGE\bin\php74\php-cgi.exe")) { throw 'PHP 7.4 package is incomplete.' }
           & "$env:STAGE\bin\php85\php.exe" -v
@@ -68,8 +70,19 @@ jobs:
           $root = Get-ChildItem $extract -Directory | Select-Object -First 1
           if (!$root) { throw 'MariaDB archive structure was not recognized.' }
           Copy-Item "$($root.FullName)\*" "$env:STAGE\bin\mysql" -Recurse -Force
-          if (!(Test-Path "$env:STAGE\bin\mysql\bin\mysqld.exe")) { throw 'MariaDB server executable is missing.' }
-          if (!(Test-Path "$env:STAGE\bin\mysql\bin\mariadb-install-db.exe")) { throw 'MariaDB first-run initializer is missing.' }
+          $mysqlStage = "$env:STAGE\bin\mysql"
+          Remove-Item "$mysqlStage\include", "$mysqlStage\docs", "$mysqlStage\mysql-test", "$mysqlStage\sql-bench", "$mysqlStage\data" -Recurse -Force -ErrorAction SilentlyContinue
+          Get-ChildItem $mysqlStage -Recurse -Include *.pdb, *.lib -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+          Get-ChildItem "$mysqlStage\bin" -File -ErrorAction SilentlyContinue | Where-Object {
+            $_.Extension -eq '.exe' -and $_.Name -notmatch '^(mysqld|mariadbd|mysqladmin|mariadb-admin|mysql|mariadb|mysqldump|mariadb-dump|mariadb-install-db|mysql_install_db|mariadb-check|mysqlcheck|mariadb-upgrade|mysql_upgrade)\.exe$'
+          } | Remove-Item -Force -ErrorAction SilentlyContinue
+          if (Test-Path "$mysqlStage\share") {
+            Get-ChildItem "$mysqlStage\share" -Directory | Where-Object {
+              $_.Name -notin @('english', 'ukrainian', 'charsets')
+            } | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+          }
+          if (!(Test-Path "$mysqlStage\bin\mysqld.exe")) { throw 'MariaDB server executable is missing.' }
+          if (!(Test-Path "$mysqlStage\bin\mariadb-install-db.exe")) { throw 'MariaDB first-run initializer is missing.' }
 
       - name: Download official Nginx and phpMyAdmin
         shell: pwsh
@@ -82,6 +95,7 @@ jobs:
           $nginxRoot = Get-ChildItem $nginxExtract -Directory | Select-Object -First 1
           if (!$nginxRoot) { throw 'Nginx archive structure was not recognized.' }
           Copy-Item "$($nginxRoot.FullName)\*" "$env:STAGE\bin\nginx" -Recurse -Force
+          Remove-Item "$env:STAGE\bin\nginx\docs", "$env:STAGE\bin\nginx\html" -Recurse -Force -ErrorAction SilentlyContinue
           if (!(Test-Path "$env:STAGE\bin\nginx\nginx.exe")) { throw 'Nginx executable is missing.' }
 
           Invoke-WebRequest 'https://files.phpmyadmin.net/phpMyAdmin/5.2.3/phpMyAdmin-5.2.3-all-languages.zip' -OutFile "$tmp\phpmyadmin.zip"
@@ -90,6 +104,14 @@ jobs:
           $pmaRoot = Get-ChildItem $pmaExtract -Directory | Select-Object -First 1
           if (!$pmaRoot) { throw 'phpMyAdmin archive structure was not recognized.' }
           Copy-Item "$($pmaRoot.FullName)\*" "$env:STAGE\bin\phpmyadmin" -Recurse -Force
+          $pmaStage = "$env:STAGE\bin\phpmyadmin"
+          Remove-Item "$pmaStage\doc", "$pmaStage\examples", "$pmaStage\setup", "$pmaStage\sql", "$pmaStage\ChangeLog", "$pmaStage\CONTRIBUTING.md", "$pmaStage\RELEASE-DATE-*" -Recurse -Force -ErrorAction SilentlyContinue
+          if (Test-Path "$pmaStage\locale") {
+            Get-ChildItem "$pmaStage\locale" -Directory | Where-Object { $_.Name -ne 'uk' } | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+          }
+          if (Test-Path "$pmaStage\themes") {
+            Get-ChildItem "$pmaStage\themes" -Directory | Where-Object { $_.Name -notin @('pmahomme', 'bootstrap') } | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+          }
 
           $pmaConfig = @(
             '<?php'
@@ -127,8 +149,8 @@ jobs:
           $base = Get-ChildItem $ahkRoot -Filter 'AutoHotkey64.exe' -Recurse | Select-Object -First 1
           if (!$compiler -or !$base) { throw 'AutoHotkey compiler or v2 base runtime was not found.' }
 
-          # Inject numeric build version matching release tag v8.5.7.<run_number>
-          $releaseTag = "v8.5.7.${{ github.run_number }}"
+          # Inject numeric build version matching release tag v8.5.8.<run_number>
+          $releaseTag = "v8.5.8.${{ github.run_number }}"
           $ahkContent = Get-Content 'UAServer.ahk' -Raw -Encoding UTF8
           $ahkContent = $ahkContent -replace 'global AppBuildTag := "[^"]*"', "global AppBuildTag := `"$releaseTag`""
           [System.IO.File]::WriteAllText("$env:GITHUB_WORKSPACE\UAServer.ahk", $ahkContent, [System.Text.UTF8Encoding]::new($false))
@@ -136,7 +158,6 @@ jobs:
 
           Copy-Item 'UAServer.ahk' "$env:STAGE\UAServer.ahk"
           Copy-Item 'logo.ico' "$env:STAGE\logo.ico"
-          Copy-Item 'app\*' "$env:STAGE\app" -Recurse -Force
           Copy-Item 'start' "$env:STAGE\start" -Recurse -Force
 
           & $compiler.FullName /in "$env:GITHUB_WORKSPACE\UAServer.ahk" /out "$env:STAGE\UAServer.exe" /icon "$env:GITHUB_WORKSPACE\logo.ico" /base $base.FullName /silent verbose
@@ -158,12 +179,10 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           @'
-          UAServer Free 8.5.7
-          Portable local web server.
+          UAServer Free 8.5.8
+          Portable local web server (Nginx, MariaDB, PHP 8.5/7.4, phpMyAdmin).
           Start UAServer.exe from any disk, folder or USB flash drive.
-          Put websites in the www folder.
-          MariaDB initializes its system tables on first launch at the current location.
-          PHP 8.5 and PHP 7.4, MariaDB, Nginx and phpMyAdmin are included.
+          Put WordPress, Joomla or PHP websites in the www folder.
           '@ | Set-Content "$env:STAGE\README.txt" -Encoding UTF8
 
           Compress-Archive -Path "$env:STAGE\*" -DestinationPath "$env:OUT\UAServer-Full.zip" -CompressionLevel Optimal
@@ -173,8 +192,8 @@ jobs:
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v8.5.7.${{ github.run_number }}
-          name: UAServer Free 8.5.7 (build ${{ github.run_number }})
+          tag_name: v8.5.8.${{ github.run_number }}
+          name: UAServer Free 8.5.8 (build ${{ github.run_number }})
           target_commitish: main
           make_latest: true
           generate_release_notes: true
