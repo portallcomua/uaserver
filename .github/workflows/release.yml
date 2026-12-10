@@ -149,8 +149,8 @@ jobs:
           $base = Get-ChildItem $ahkRoot -Filter 'AutoHotkey64.exe' -Recurse | Select-Object -First 1
           if (!$compiler -or !$base) { throw 'AutoHotkey compiler or v2 base runtime was not found.' }
 
-          # Inject numeric build version matching release tag v8.5.8.<run_number>
-          $releaseTag = "v8.5.8.${{ github.run_number }}"
+          # Inject numeric build version matching release tag v8.5.9.<run_number>
+          $releaseTag = "v8.5.9.${{ github.run_number }}"
           $ahkContent = Get-Content 'UAServer.ahk' -Raw -Encoding UTF8
           $ahkContent = $ahkContent -replace 'global AppBuildTag := "[^"]*"', "global AppBuildTag := `"$releaseTag`""
           [System.IO.File]::WriteAllText("$env:GITHUB_WORKSPACE\UAServer.ahk", $ahkContent, [System.Text.UTF8Encoding]::new($false))
@@ -179,7 +179,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           @'
-          UAServer Free 8.5.8
+          UAServer Free 8.5.9
           Portable local web server (Nginx, MariaDB, PHP 8.5/7.4, phpMyAdmin).
           Start UAServer.exe from any disk, folder or USB flash drive.
           Put WordPress, Joomla or PHP websites in the www folder.
@@ -192,8 +192,8 @@ jobs:
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v8.5.8.${{ github.run_number }}
-          name: UAServer Free 8.5.8 (build ${{ github.run_number }})
+          tag_name: v8.5.9.${{ github.run_number }}
+          name: UAServer Free 8.5.9 (build ${{ github.run_number }})
           target_commitish: main
           make_latest: true
           generate_release_notes: true
