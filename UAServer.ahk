@@ -3,7 +3,7 @@
 Persistent()
 
 ; ============================================================
-; UAServer Free 8.5.11 (Turbo & USB Rock-Solid Edition)
+; UAServer Free 8.5.12 (Turbo & USB Rock-Solid Edition)
 ; Портативний локальний сервер (Nginx + PHP FastCGI Pool + MariaDB + phpMyAdmin)
 ; - Миттєвий запуск і вихід без WMI, зайвих мережевих запитів і зависань на USB
 ; - Меню в треї відкривається лівим кліком (ЛКМ) і правим кліком (ПКМ)
@@ -12,8 +12,8 @@ Persistent()
 ; ============================================================
 
 global AppName := "UAServer Free"
-global AppVersion := "8.5.11"
-global AppBuildTag := "v8.5.11.0"
+global AppVersion := "8.5.12"
+global AppBuildTag := "v8.5.12.0"
 global BaseDir := RTrim(A_ScriptDir, "\/")
 
 global DefaultHttpPort := 80
@@ -23,6 +23,7 @@ global PhpWorkerCount := 3
 global CachedWorkTmpKey := ""
 global CachedWorkTmpDir := ""
 global IsRemovableCached := -1
+global WorkerJobHandle := 0
 
 global CurPort := DefaultHttpPort
 global PhpPort := DefaultPhpPort
@@ -1017,9 +1018,9 @@ WriteMysqlConfig() {
     if HasNonAscii(basePath) || HasNonAscii(dataPath) || HasNonAscii(tempPath) || HasNonAscii(logPath) {
         basePath := "."
         dataPath := "data"
-        tempPath := "../../../tmp"
-        logPath := "../../../logs/mysql_error.log"
-        pidPath := "../../../logs/mysqld.pid"
+        tempPath := "../../tmp"
+        logPath := "../../logs/mysql_error.log"
+        pidPath := "../../logs/mysqld.pid"
     }
 
     isUsb := IsRemovableDrive()
@@ -1125,9 +1126,9 @@ EnsurePhpMyAdminConfig() {
             existing := FileRead(configPath, "UTF-8")
             updated := existing
             if RegExMatch(updated, "\$cfg\['Servers'\]\[\$i\]\['port'\]")
-                updated := RegExReplace(updated, "\$cfg\['Servers'\]\[\$i\]\['port'\]\s*=\s*[^;]+;", "$cfg['Servers'][$i]['port'] = '" MysqlPort "';")
+                updated := RegExReplace(updated, "\$cfg\['Servers'\]\[\$i\]\['port'\]\s*=\s*[^;]+;", "$$cfg['Servers'][$$i]['port'] = '" MysqlPort "';")
             else if InStr(updated, "['host']")
-                updated := RegExReplace(updated, "(\$cfg\['Servers'\]\[\$i\]\['host'\]\s*=[^;]+;)", "$1`n$cfg['Servers'][$i]['port'] = '" MysqlPort "';")
+                updated := RegExReplace(updated, "(\$cfg\['Servers'\]\[\$i\]\['host'\]\s*=[^;]+;)", "$1`n$$cfg['Servers'][$$i]['port'] = '" MysqlPort "';")
 
             if !InStr(updated, "['TempDir']")
                 updated .= "`n$cfg['TempDir'] = './tmp/';`n"
@@ -1339,8 +1340,10 @@ EnsureMysqlData() {
         "UAServer Free",
         1
     )
-    command := '"' installerExe '" --datadir=data --port=' MysqlPort ' --silent'
-    result := RunWait(command, MysqlDir, "Hide")
+    safeInstallerExe := PortableWinPath(installerExe)
+    safeMysqlDir := PortableWinPath(MysqlDir)
+    command := '"' safeInstallerExe '" --datadir=data --port=' MysqlPort ' --silent'
+    result := RunWait(command, safeMysqlDir, "Hide")
 
     if result != 0 || !DirExist(systemTables) {
         try {
@@ -2249,6 +2252,50 @@ RunSyncExecute(targetEdit, dirPush, chkWww, chkDb, lv, statusLbl, syncBtn, analy
 ; КЕРУВАННЯ PHP-CGI WORKERS ТА ТРИГЕРОМ СИНХРОНІЗАЦІЇ
 ; ============================================================
 
+AssignProcessToKillJob(pid) {
+    global WorkerJobHandle
+    if !pid
+        return
+    if !WorkerJobHandle {
+        WorkerJobHandle := DllCall("CreateJobObjectW", "ptr", 0, "ptr", 0, "ptr")
+        if WorkerJobHandle {
+            infoSize := (A_PtrSize = 8) ? 144 : 112
+            info := Buffer(infoSize, 0)
+            NumPut("uint", 0x2000, info, 16) ; JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if !DllCall("SetInformationJobObject", "ptr", WorkerJobHandle, "int", 9, "ptr", info, "uint", infoSize, "int") {
+                DllCall("CloseHandle", "ptr", WorkerJobHandle)
+                WorkerJobHandle := 0
+            }
+        }
+    }
+    if WorkerJobHandle {
+        hProc := DllCall("OpenProcess", "uint", 0x0101, "int", 0, "uint", pid, "ptr") ; PROCESS_SET_QUOTA | PROCESS_TERMINATE
+        if hProc {
+            DllCall("AssignProcessToJobObject", "ptr", WorkerJobHandle, "ptr", hProc, "int")
+            DllCall("CloseHandle", "ptr", hProc)
+        }
+    }
+}
+
+PushUniquePid(arr, pid) {
+    if !pid || pid <= 0
+        return
+    for existing in arr {
+        if existing = pid
+            return
+    }
+    arr.Push(pid)
+}
+
+ForceKillPidTree(pid) {
+    if !pid || !ProcessExist(pid)
+        return
+    try ProcessClose(pid)
+    if ProcessExist(pid) {
+        try RunWait('taskkill.exe /F /T /PID ' pid, , "Hide")
+    }
+}
+
 StartPhpWorkerOnPort(port) {
     global PhpExe, PhpIni, PhpDir, SyncTriggerFile
 
@@ -2258,6 +2305,7 @@ StartPhpWorkerOnPort(port) {
     phpCommand := '"' PhpExe '" -b 127.0.0.1:' port ' -c "' PhpIni '"'
     pid := 0
     Run(phpCommand, PhpDir, "Hide", &pid)
+    AssignProcessToKillJob(pid)
     return pid
 }
 
@@ -2333,7 +2381,8 @@ RunNginxTestWithDiagnostics(nginxArgs) {
     if FileExist(nginxTestLog)
         try FileDelete(nginxTestLog)
 
-    psCmd := "& '" StrReplace(NginxExe, "'", "''") "' " StrReplace(nginxArgs, "'", "''") " -t *>&1 | Out-File -FilePath '" StrReplace(nginxTestLog, "'", "''") "' -Encoding utf8"
+    psNginxArgs := StrReplace(nginxArgs, '"', "'")
+    psCmd := "& '" StrReplace(NginxExe, "'", "''") "' " psNginxArgs " -t *>&1 | Out-File -FilePath '" StrReplace(nginxTestLog, "'", "''") "' -Encoding utf8"
     try RunWait('powershell.exe -NoLogo -NoProfile -Command "' psCmd '"', NginxDir, "Hide")
 
     testDetails := ""
@@ -2359,7 +2408,7 @@ SetFastBootTrayMenu() {
 }
 
 HasRunningLocalProcesses() {
-    global NginxPID, MysqlPID, PhpWorkers, NginxDir, PhpDir, MysqlDir
+    global NginxPID, MysqlPID, PhpWorkers, NginxDir, BaseDir
     if (NginxPID && ProcessExist(NginxPID)) || (MysqlPID && ProcessExist(MysqlPID))
         return true
     for w in PhpWorkers {
@@ -2375,11 +2424,9 @@ HasRunningLocalProcesses() {
         } catch {
         }
     }
+    if FindProcessesByDir(["nginx.exe", "php-cgi.exe", "mysqld.exe", "mariadbd.exe"], BaseDir "\bin").Length > 0
+        return true
     if FindLocalMysqlPID()
-        return true
-    if FindProcessesByDir(["nginx.exe"], NginxDir).Length > 0
-        return true
-    if FindProcessesByDir(["php-cgi.exe"], PhpDir).Length > 0
         return true
     return false
 }
@@ -2395,14 +2442,10 @@ StartServer(openStartPage := false) {
     bootBegin := A_TickCount
     UpdatePaths()
 
-    needStop := ServerStarted || NginxPID || MysqlPID || PhpWorkers.Length > 0
-        || !IsTcpPortFree(DefaultHttpPort) || !IsTcpPortFree(DefaultMysqlPort) || !IsTcpPortFree(DefaultPhpPort)
-    if needStop {
-        if HasRunningLocalProcesses() {
-            if !StopServer() {
-                try UpdateMenu()
-                return
-            }
+    if ServerStarted || HasRunningLocalProcesses() {
+        if !StopServer() {
+            try UpdateMenu()
+            return
         }
     }
 
@@ -2438,7 +2481,7 @@ StartServer(openStartPage := false) {
         for w in PhpWorkers
             workersSig .= (workersSig != "" ? "," : "") . w.port
 
-        currentSig := "v8511|" BaseDir "|" WorkTmpDir "|" CurPHP "|" CurPort "|" MysqlPort "|" workersSig "|" (FileExist(CaCertFile) ? "1" : "0") "|" (hasIpv6 ? "1" : "0")
+        currentSig := "v8512|" BaseDir "|" WorkTmpDir "|" CurPHP "|" CurPort "|" MysqlPort "|" workersSig "|" (FileExist(CaCertFile) ? "1" : "0") "|" (hasIpv6 ? "1" : "0")
         savedSig := IniRead(settingsFile, "Cache", "ConfigSig", "")
 
         configsReady := (savedSig = currentSig)
@@ -2492,6 +2535,7 @@ StartServer(openStartPage := false) {
         }
 
         Run('"' NginxExe '" ' nginxArgs, NginxDir, "Hide", &NginxPID)
+        AssignProcessToKillJob(NginxPID)
 
         ; Неблокуюче очікування готовності Nginx (на USB до 12 с, на ПК до 5 с)
         nginxTimeout := IsRemovableDrive() ? 12000 : 5000
@@ -2649,11 +2693,10 @@ SendMysqlShutdown(ports) {
 }
 
 StopServer(*) {
-    global NginxExe, NginxDir, NginxConf, PhpDir
+    global NginxExe, NginxDir, NginxConf, BaseDir
     global MysqlAdminExe, MysqlDir, MysqlPort, MysqlPidFile, LogsDir
     global NginxPID, PhpWorkers, MysqlPID
-    global DefaultHttpPort, DefaultPhpPort, DefaultMysqlPort
-    global ServerStarted, IsStopping, CurPort
+    global ServerStarted, IsStopping
 
     if IsStopping
         return true
@@ -2663,22 +2706,50 @@ StopServer(*) {
     stopFailed := false
 
     try {
-        ; 1. Миттєво збираємо PID усіх власних процесів (один раз!)
+        binDir := BaseDir "\bin"
+
+        ; 1. ОДНИМ знімком Win32 API збираємо ВСІ процеси саме цього UAServer (nginx, php85, php74, mysql)
         nginxPids := []
+        phpPids := []
+        mysqlPids := []
+
         if NginxPID && ProcessExist(NginxPID)
-            nginxPids.Push(NginxPID)
+            PushUniquePid(nginxPids, NginxPID)
         nginxPidFile := NginxDir "\logs\nginx.pid"
         if FileExist(nginxPidFile) {
             try {
                 p := Trim(FileRead(nginxPidFile, "UTF-8"))
                 if RegExMatch(p, "^\d+$") && ProcessExist(Integer(p))
-                    nginxPids.Push(Integer(p))
+                    PushUniquePid(nginxPids, Integer(p))
             } catch {
             }
         }
-        if nginxPids.Length = 0 && !IsTcpPortFree(CurPort) {
-            for proc in FindProcessesByDir(["nginx.exe"], NginxDir)
-                nginxPids.Push(proc.pid)
+
+        for worker in PhpWorkers {
+            if worker.pid && ProcessExist(worker.pid)
+                PushUniquePid(phpPids, worker.pid)
+        }
+        PhpWorkers := []
+
+        if MysqlPID && ProcessExist(MysqlPID)
+            PushUniquePid(mysqlPids, MysqlPID)
+        if FileExist(MysqlPidFile) {
+            try {
+                p := Trim(FileRead(MysqlPidFile, "UTF-8"))
+                if RegExMatch(p, "^\d+$") && ProcessExist(Integer(p))
+                    PushUniquePid(mysqlPids, Integer(p))
+            } catch {
+            }
+        }
+
+        for proc in FindProcessesByDir(["nginx.exe", "php-cgi.exe", "mysqld.exe", "mariadbd.exe"], binDir) {
+            lname := StrLower(proc.name)
+            if lname = "nginx.exe"
+                PushUniquePid(nginxPids, proc.pid)
+            else if lname = "php-cgi.exe"
+                PushUniquePid(phpPids, proc.pid)
+            else
+                PushUniquePid(mysqlPids, proc.pid)
         }
 
         mysqlCandidatePorts := []
@@ -2688,35 +2759,13 @@ StopServer(*) {
         if MysqlPort > 0 && MysqlPort != iniMysqlPort
             mysqlCandidatePorts.Push(MysqlPort)
 
-        localMysqlPID := 0
-        if MysqlPID && ProcessExist(MysqlPID) {
-            localMysqlPID := MysqlPID
-        } else if FileExist(MysqlPidFile) {
-            try {
-                p := Trim(FileRead(MysqlPidFile, "UTF-8"))
-                if RegExMatch(p, "^\d+$") && ProcessExist(Integer(p))
-                    localMysqlPID := Integer(p)
-            } catch {
-            }
-        }
-        if !localMysqlPID {
-            for candPort in mysqlCandidatePorts {
-                if !IsTcpPortFree(candPort) {
-                    localMysqlPID := FindLocalMysqlPID()
-                    break
-                }
-            }
-        }
-        if !localMysqlPID && !IsTcpPortFree(DefaultMysqlPort)
-            localMysqlPID := FindLocalMysqlPID()
-
-        ; 2. ПАРАЛЕЛЬНО запускаємо швидку зупинку Nginx (-s stop) і штатний shutdown MariaDB
+        ; 2. ПАРАЛЕЛЬНО: швидкий nginx -s stop, штатний shutdown MariaDB і негайне закриття ВСІХ php-cgi.exe
         if nginxPids.Length > 0 && FileExist(NginxExe) && FileExist(NginxConf) {
             try Run('"' NginxExe '" ' GetNginxCliArgs() ' -s stop', NginxDir, "Hide")
         }
 
         mysqlShutdownSent := false
-        if localMysqlPID {
+        if mysqlPids.Length > 0 {
             if !FileExist(MysqlAdminExe) {
                 stopFailed := true
             } else {
@@ -2724,26 +2773,36 @@ StopServer(*) {
             }
         }
 
-        ; 3. Негайно закриваємо PHP FastCGI воркерів (вони stateless)
-        for worker in PhpWorkers {
-            if worker.pid && ProcessExist(worker.pid)
-                try ProcessClose(worker.pid)
-        }
-        PhpWorkers := []
-        if !IsTcpPortFree(DefaultPhpPort) {
-            for proc in FindProcessesByDir(["php-cgi.exe"], PhpDir) {
-                try ProcessClose(proc.pid)
-            }
+        for pp in phpPids {
+            if ProcessExist(pp)
+                try ProcessClose(pp)
         }
 
-        ; 4. ОДИН паралельний цикл очікування для Nginx (макс 1.2 с) і MariaDB (макс 15 с) із повтором shutdown
+        ; 3. ОДИН паралельний цикл очікування + примусове добивання залишків PHP та Nginx
         stopStart := A_TickCount
+        phpForceDone := false
+        nginxCloseDone := false
         nginxForceDone := false
         lastMysqlAttempt := stopStart
         mysqlRetry1Done := false
         mysqlRetry2Done := false
+
         loop {
             elapsed := A_TickCount - stopStart
+
+            phpAlive := false
+            for pp in phpPids {
+                if ProcessExist(pp) {
+                    phpAlive := true
+                    break
+                }
+            }
+            if phpAlive && !phpForceDone && elapsed >= 350 {
+                phpForceDone := true
+                for pp in phpPids
+                    ForceKillPidTree(pp)
+                phpAlive := false
+            }
 
             nginxAlive := false
             for np in nginxPids {
@@ -2752,16 +2811,29 @@ StopServer(*) {
                     break
                 }
             }
-            if nginxAlive && !nginxForceDone && elapsed >= 1200 {
+            if nginxAlive && !nginxCloseDone && elapsed >= 900 {
+                nginxCloseDone := true
+                for proc in FindProcessesByDir(["nginx.exe"], binDir)
+                    PushUniquePid(nginxPids, proc.pid)
+                for np in nginxPids {
+                    if ProcessExist(np)
+                        try ProcessClose(np)
+                }
+            }
+            if nginxAlive && !nginxForceDone && elapsed >= 1500 {
                 nginxForceDone := true
-                for proc in FindProcessesByDir(["nginx.exe"], NginxDir)
-                    try ProcessClose(proc.pid)
                 for np in nginxPids
-                    try ProcessClose(np)
+                    ForceKillPidTree(np)
                 nginxAlive := false
             }
 
-            mysqlAlive := (localMysqlPID && ProcessExist(localMysqlPID))
+            mysqlAlive := false
+            for mp in mysqlPids {
+                if ProcessExist(mp) {
+                    mysqlAlive := true
+                    break
+                }
+            }
             if mysqlAlive && FileExist(MysqlAdminExe) {
                 if !mysqlShutdownSent && (A_TickCount - lastMysqlAttempt >= 250) {
                     lastMysqlAttempt := A_TickCount
@@ -2775,19 +2847,31 @@ StopServer(*) {
                 }
             }
 
-            if !nginxAlive && !mysqlAlive
+            if !phpAlive && !nginxAlive && !mysqlAlive
                 break
-            if !nginxAlive && elapsed >= 15000
+            if !phpAlive && !nginxAlive && elapsed >= 15000
                 break
 
             Sleep(40)
+        }
+
+        ; 4. Контрольний фінальний прохід: жодного осиротілого php-cgi.exe або nginx.exe у BaseDir\bin
+        for proc in FindProcessesByDir(["php-cgi.exe", "nginx.exe"], binDir) {
+            ForceKillPidTree(proc.pid)
         }
 
         NginxPID := 0
         if FileExist(nginxPidFile)
             try FileDelete(nginxPidFile)
 
-        if localMysqlPID && ProcessExist(localMysqlPID) {
+        remainingMysql := false
+        for mp in mysqlPids {
+            if ProcessExist(mp) {
+                remainingMysql := true
+                break
+            }
+        }
+        if remainingMysql {
             stopFailed := true
         } else {
             MysqlPID := 0
@@ -2805,11 +2889,11 @@ StopServer(*) {
         lastMysqlErr := ReadLastLogLine(LogsDir "\mysql_error.log")
         MsgBox(
             L(
-                "Не вдалося штатно зупинити MariaDB (можливо, змінено пароль root, процес завис або ще записує дані)."
+                "PHP та Nginx зупинено, але не вдалося штатно зупинити MariaDB (можливо, змінено пароль root, процес завис або ще записує дані)."
                 . "`n`nНовий процес не запускатиметься, щоб не пошкодити бази даних."
                 . (lastMysqlErr != "" ? "`n`n" lastMysqlErr : "")
                 . "`n`nПеревір logs/mysql_error.log.",
-                "MariaDB could not be stopped cleanly."
+                "PHP and Nginx stopped, but MariaDB could not be stopped cleanly."
                 . "`n`nA new process will not be started to protect your databases."
                 . (lastMysqlErr != "" ? "`n`n" lastMysqlErr : "")
                 . "`n`nCheck logs/mysql_error.log."
@@ -3102,7 +3186,7 @@ StartGitHubAutoUpdate(downloadUrl, targetTag) {
         . "    $handler.AllowAutoRedirect = $true`r`n"
         . "    $client = New-Object System.Net.Http.HttpClient($handler)`r`n"
         . "    $client.Timeout = [TimeSpan]::FromMinutes(30)`r`n"
-        . "    $client.DefaultRequestHeaders.UserAgent.ParseAdd('UAServer-AutoUpdater/8.5.11')`r`n"
+        . "    $client.DefaultRequestHeaders.UserAgent.ParseAdd('UAServer-AutoUpdater/8.5.12')`r`n"
         . "    $resp = $client.GetAsync('" psUrl "', [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()`r`n"
         . "    $resp.EnsureSuccessStatusCode()`r`n"
         . "    $total = $resp.Content.Headers.ContentLength`r`n"
@@ -3148,7 +3232,7 @@ StartGitHubAutoUpdate(downloadUrl, targetTag) {
         . "        $t = Join-Path '" psBase "' $md`r`n"
         . "        if (Test-Path $s) { New-Item -ItemType Directory -Force -Path $t | Out-Null; Copy-Item ($s + '\*') $t -Recurse -Force }`r`n"
         . "    }`r`n"
-        . "    foreach ($f in @('UAServer.ahk','logo.ico','README.txt')) {`r`n"
+        . "    foreach ($f in @('logo.ico','README.txt')) {`r`n"
         . "        $s = Join-Path '" psStage "' $f`r`n"
         . "        if (Test-Path $s) { Copy-Item $s (Join-Path '" psBase "' $f) -Force }`r`n"
         . "    }`r`n"
@@ -3159,6 +3243,10 @@ StartGitHubAutoUpdate(downloadUrl, targetTag) {
         . "    Remove-Item '" psZip "' -Force -ErrorAction SilentlyContinue`r`n"
         . "    Set-Status 'DONE|100|Оновлення готове до перезапуску!|Завершення...'`r`n"
         . "} catch {`r`n"
+        . "    if ($fs) { try { $fs.Close() } catch {} }`r`n"
+        . "    if ($stream) { try { $stream.Close() } catch {} }`r`n"
+        . "    if ($resp) { try { $resp.Dispose() } catch {} }`r`n"
+        . "    if ($client) { try { $client.Dispose() } catch {} }`r`n"
         . "    Set-Status ('ERROR|0|' + $_.Exception.Message + '|Помилка')`r`n"
         . "    exit 1`r`n"
         . "}`r`n"
@@ -3202,7 +3290,10 @@ PollGitHubUpdate(statusLbl, speedLbl, progBar) {
                     newExe := BaseDir "\UAServer.exe.new"
                     curExe := BaseDir "\UAServer.exe"
                     if A_IsCompiled && FileExist(newExe) {
-                        swapCmd := 'Start-Sleep -Milliseconds 700; Move-Item -Force "' StrReplace(newExe, '"', '`"') '" "' StrReplace(curExe, '"', '`"') '"; Start-Process -FilePath "' StrReplace(curExe, '"', '`"') '" -WorkingDirectory "' StrReplace(BaseDir, '"', '`"') '"'
+                        psNew := StrReplace(newExe, "'", "''")
+                        psCur := StrReplace(curExe, "'", "''")
+                        psDir := StrReplace(BaseDir, "'", "''")
+                        swapCmd := "Start-Sleep -Milliseconds 800; for($i=0;$i -lt 10;$i++){try{Move-Item -LiteralPath '" psNew "' -Destination '" psCur "' -Force;break}catch{Start-Sleep -Milliseconds 400}}; Start-Process -FilePath '" psCur "' -WorkingDirectory '" psDir "'"
                         Run('powershell.exe -NoLogo -NoProfile -WindowStyle Hidden -Command "' swapCmd '"', BaseDir, "Hide")
                     } else {
                         Run('"' A_AhkPath '" "' A_ScriptFullPath '"', BaseDir)
