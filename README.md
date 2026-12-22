@@ -1,4 +1,4 @@
-# UAServer Free 8.5.10
+# UAServer Free 8.5.11
 
 Максимально оптимізований портативний локальний вебсервер для Windows (WordPress, Joomla, OpenCart, PHP): Nginx, MariaDB, PHP 8.5 / 7.4 та phpMyAdmin.
 Працює стабільно й швидко як на ПК (HDD/SSD), так і на USB-флешці — незалежно від літери диска, пробілів чи кирилиці в шляху.
@@ -10,18 +10,19 @@
 - **Full — повний офлайн-архів:** https://github.com/portallcomua/uaserver/releases/latest/download/UAServer-Full.zip
 - **Online — онлайн-інсталятор:** https://github.com/portallcomua/uaserver/releases/latest/download/UAServer-Online.zip
 
-## Що виправлено й оптимізовано у 8.5.10
+## Що виправлено й оптимізовано у 8.5.11
 
-- **100% стабільний запуск на USB-флешці:**
-  - Переведено WinSock2-перевірку портів і MariaDB на справжній неблокуючий `ioctlsocket(FIONBIO) + select()` (`ConnectTcpNonBlocking`) замість блокуючого `connect()`, який на Windows зависав по 2 с на закритих портах.
-  - Збільшено очікування холодного старту Nginx на USB до `12 с` (на ПК `5 с`) із миттєвим виходом при реальному падінні процесу.
-  - Прибрано «фантомні» старі помилки з `nginx_error.log`: перед стартом фіксується зміщення логів, і `ReadLogSinceOffset()` показує лише помилки поточного запуску.
-  - Додано кешування перевірки `WorkTmpDir`, `IsRemovableDrive()` і пропуск зайвих `GetLongPathNameW` на USB.
-- **Миттєвий вихід із програми (меню «Вийти»):**
-  - `StopServer()` переведено на **паралельну зупинку**: одночасно запускає `nginx -s stop` (замість повільного graceful `-s quit`), закриває PHP-воркерів і запускає `mysqladmin shutdown` у фоні (тільки якщо MariaDB реально запущена), очікуючи всі PID в одному циклі.
-  - Прибрано зайве видалення папки `session` на кожному виході та холостий запуск `StopServer()` при наявності «битих» `.pid`-файлів без живих процесів.
-- **Стабільність PHP / Nginx проти помилки `WSARecv() 10054`:**
-  - Для PHP 8.5 встановлено `opcache.jit=disable` (усуває випадкові збої `php-cgi.exe` під WordPress-плагінами), увімкнено `opcache.file_cache_consistency_checks=1`, `PHP_FCGI_CHILDREN=0`, `max_fails=2 fail_timeout=3s` в upstream Nginx і перевірку живих воркерів кожну 1 с.
+- **Сумісність `my.ini` з MariaDB 12.1.2 та автоперевірка у CI:**
+  - Видалено параметр `innodb_stats_on_metadata=OFF` (прибраний у MariaDB 11.1+ — блокував запуск 12.1.2), а також застарілий `query_cache_*`, зайві `thread_handling=pool-of-threads` та `explicit_defaults_for_timestamp`.
+  - Змінено `innodb_flush_log_at_trx_commit=2` для безпечної й швидкої роботи баз на USB-флешці.
+  - У GitHub Actions додано автоматичну перевірку конфігу `mysqld.exe --validate-config`.
+- **Надійна зупинка MariaDB (`StopServer`):**
+  - `StopServer()` тепер читає фактичний порт із `my.ini` (`ReadMysqlIniPort`), збільшує `--connect-timeout=5`, чекає відкриття TCP-порту й повторює `mysqladmin shutdown`, не чіпаючи сторонні MySQL-сервери.
+  - У разі збою зупинки показує реальний рядок помилки з `logs/mysql_error.log`.
+- **Виправлено зависле меню «⏳ Запуск сервера...»:**
+  - Додано виклик `UpdateMenu()` при ранніх виходах зі `StartServer()` і сповіщення `TrayTip` під час першої ініціалізації MariaDB (`mariadb-install-db.exe`).
+- **Попередні ключові оптимізації (8.5.10):**
+  - Неблокуючий WinSock2 `ioctlsocket(FIONBIO)+select()`, таймаут Nginx `12 с` на USB / `5 с` на ПК, `ReadLogSinceOffset()` для свіжих логів, паралельна швидка зупинка (`nginx -s stop` + `mysqladmin` + PHP), `opcache.jit=disable` і кешування `WorkTmpDir`.
 
 ## Збірка
 

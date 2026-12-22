@@ -3,7 +3,7 @@
 Persistent()
 
 ; ============================================================
-; UAServer Free 8.5.10 (Turbo & USB Rock-Solid Edition)
+; UAServer Free 8.5.11 (Turbo & USB Rock-Solid Edition)
 ; Портативний локальний сервер (Nginx + PHP FastCGI Pool + MariaDB + phpMyAdmin)
 ; - Миттєвий запуск і вихід без WMI, зайвих мережевих запитів і зависань на USB
 ; - Меню в треї відкривається лівим кліком (ЛКМ) і правим кліком (ПКМ)
@@ -12,8 +12,8 @@ Persistent()
 ; ============================================================
 
 global AppName := "UAServer Free"
-global AppVersion := "8.5.10"
-global AppBuildTag := "v8.5.10.0"
+global AppVersion := "8.5.11"
+global AppBuildTag := "v8.5.11.0"
 global BaseDir := RTrim(A_ScriptDir, "\/")
 
 global DefaultHttpPort := 80
@@ -1056,7 +1056,6 @@ WriteMysqlConfig() {
         . "skip-log-bin`n"
         . "skip-name-resolve`n"
         . "skip-external-locking`n"
-        . "thread_handling=pool-of-threads`n"
         . "max_connect_errors=100000`n"
         . "character-set-server=utf8mb4`n"
         . "collation-server=utf8mb4_unicode_ci`n"
@@ -1073,24 +1072,19 @@ WriteMysqlConfig() {
         . "table_open_cache=1200`n"
         . "table_definition_cache=800`n"
         . "thread_cache_size=16`n"
-        . "query_cache_type=1`n"
-        . "query_cache_size=32M`n"
-        . "query_cache_limit=2M`n"
         . "default_storage_engine=InnoDB`n"
         . "innodb_buffer_pool_size=" poolSize "`n"
         . "innodb_log_file_size=" redoLogSize "`n"
         . "innodb_log_buffer_size=8M`n"
-        . "innodb_flush_log_at_trx_commit=0`n"
+        . "innodb_flush_log_at_trx_commit=2`n"
         . "innodb_doublewrite=0`n"
         . "innodb_io_capacity=2000`n"
         . "innodb_read_io_threads=4`n"
         . "innodb_write_io_threads=4`n"
-        . "innodb_stats_on_metadata=OFF`n"
         . "innodb_lock_wait_timeout=50`n"
         . "innodb_buffer_pool_load_at_startup=OFF`n"
         . "innodb_buffer_pool_dump_at_shutdown=OFF`n"
         . "performance_schema=OFF`n"
-        . "explicit_defaults_for_timestamp=true`n"
         . "sql_mode=NO_ENGINE_SUBSTITUTION`n"
 
     WriteTextFile(MysqlIni, conf)
@@ -1337,6 +1331,14 @@ EnsureMysqlData() {
         )
     }
 
+    try TrayTip(
+        L(
+            "Перший запуск: ініціалізація бази даних MariaDB (10–30 с)...",
+            "First run: initializing MariaDB database (10–30 s)..."
+        ),
+        "UAServer Free",
+        1
+    )
     command := '"' installerExe '" --datadir=data --port=' MysqlPort ' --silent'
     result := RunWait(command, MysqlDir, "Hide")
 
@@ -2397,8 +2399,10 @@ StartServer(openStartPage := false) {
         || !IsTcpPortFree(DefaultHttpPort) || !IsTcpPortFree(DefaultMysqlPort) || !IsTcpPortFree(DefaultPhpPort)
     if needStop {
         if HasRunningLocalProcesses() {
-            if !StopServer()
+            if !StopServer() {
+                try UpdateMenu()
                 return
+            }
         }
     }
 
@@ -2413,6 +2417,7 @@ StartServer(openStartPage := false) {
         missing .= "`n- " PhpMyAdminDir
 
     if missing != "" {
+        try UpdateMenu()
         MsgBox(
             L("Не знайдено необхідні файли або папки:`n", "Required files or folders not found:`n")
             . missing . "`n`n"
@@ -2433,7 +2438,7 @@ StartServer(openStartPage := false) {
         for w in PhpWorkers
             workersSig .= (workersSig != "" ? "," : "") . w.port
 
-        currentSig := "v8510|" BaseDir "|" WorkTmpDir "|" CurPHP "|" CurPort "|" MysqlPort "|" workersSig "|" (FileExist(CaCertFile) ? "1" : "0") "|" (hasIpv6 ? "1" : "0")
+        currentSig := "v8511|" BaseDir "|" WorkTmpDir "|" CurPHP "|" CurPort "|" MysqlPort "|" workersSig "|" (FileExist(CaCertFile) ? "1" : "0") "|" (hasIpv6 ? "1" : "0")
         savedSig := IniRead(settingsFile, "Cache", "ConfigSig", "")
 
         configsReady := (savedSig = currentSig)
@@ -2607,9 +2612,45 @@ StartServer(openStartPage := false) {
 ; ШВИДКА ПАРАЛЕЛЬНА ЗУПИНКА СЕРВЕРА (БЕЗ ЗАВИСАНЬ НА ВИХОДІ)
 ; ============================================================
 
+ReadMysqlIniPort() {
+    global MysqlIni
+    if !FileExist(MysqlIni)
+        return 0
+    try {
+        raw := Trim(IniRead(MysqlIni, "mysqld", "port", ""))
+        if RegExMatch(raw, "^\d+$") {
+            p := Integer(raw)
+            if p >= 1 && p <= 65535
+                return p
+        }
+    } catch {
+    }
+    return 0
+}
+
+SendMysqlShutdown(ports) {
+    global MysqlAdminExe, MysqlDir
+    if !FileExist(MysqlAdminExe)
+        return false
+
+    sent := false
+    for port in ports {
+        if IsTcpPortListening(port, 100) {
+            mysqlStopCommand := '"' MysqlAdminExe '" --no-defaults --protocol=tcp --connect-timeout=5'
+                . ' -u root -h 127.0.0.1 -P ' port
+                . ' shutdown'
+            try {
+                Run(mysqlStopCommand, MysqlDir, "Hide")
+                sent := true
+            }
+        }
+    }
+    return sent
+}
+
 StopServer(*) {
     global NginxExe, NginxDir, NginxConf, PhpDir
-    global MysqlAdminExe, MysqlDir, MysqlPort, MysqlPidFile
+    global MysqlAdminExe, MysqlDir, MysqlPort, MysqlPidFile, LogsDir
     global NginxPID, PhpWorkers, MysqlPID
     global DefaultHttpPort, DefaultPhpPort, DefaultMysqlPort
     global ServerStarted, IsStopping, CurPort
@@ -2640,6 +2681,13 @@ StopServer(*) {
                 nginxPids.Push(proc.pid)
         }
 
+        mysqlCandidatePorts := []
+        iniMysqlPort := ReadMysqlIniPort()
+        if iniMysqlPort > 0
+            mysqlCandidatePorts.Push(iniMysqlPort)
+        if MysqlPort > 0 && MysqlPort != iniMysqlPort
+            mysqlCandidatePorts.Push(MysqlPort)
+
         localMysqlPID := 0
         if MysqlPID && ProcessExist(MysqlPID) {
             localMysqlPID := MysqlPID
@@ -2651,7 +2699,15 @@ StopServer(*) {
             } catch {
             }
         }
-        if !localMysqlPID && (!IsTcpPortFree(MysqlPort) || !IsTcpPortFree(DefaultMysqlPort))
+        if !localMysqlPID {
+            for candPort in mysqlCandidatePorts {
+                if !IsTcpPortFree(candPort) {
+                    localMysqlPID := FindLocalMysqlPID()
+                    break
+                }
+            }
+        }
+        if !localMysqlPID && !IsTcpPortFree(DefaultMysqlPort)
             localMysqlPID := FindLocalMysqlPID()
 
         ; 2. ПАРАЛЕЛЬНО запускаємо швидку зупинку Nginx (-s stop) і штатний shutdown MariaDB
@@ -2659,14 +2715,12 @@ StopServer(*) {
             try Run('"' NginxExe '" ' GetNginxCliArgs() ' -s stop', NginxDir, "Hide")
         }
 
+        mysqlShutdownSent := false
         if localMysqlPID {
             if !FileExist(MysqlAdminExe) {
                 stopFailed := true
             } else {
-                mysqlStopCommand := '"' MysqlAdminExe '" --no-defaults --protocol=tcp --connect-timeout=2'
-                    . ' -u root -h 127.0.0.1 -P ' MysqlPort
-                    . ' shutdown'
-                try Run(mysqlStopCommand, MysqlDir, "Hide")
+                mysqlShutdownSent := SendMysqlShutdown(mysqlCandidatePorts)
             }
         }
 
@@ -2682,9 +2736,12 @@ StopServer(*) {
             }
         }
 
-        ; 4. ОДИН паралельний цикл очікування для Nginx (макс 1.2 с) і MariaDB (макс 15 с)
+        ; 4. ОДИН паралельний цикл очікування для Nginx (макс 1.2 с) і MariaDB (макс 15 с) із повтором shutdown
         stopStart := A_TickCount
         nginxForceDone := false
+        lastMysqlAttempt := stopStart
+        mysqlRetry1Done := false
+        mysqlRetry2Done := false
         loop {
             elapsed := A_TickCount - stopStart
 
@@ -2705,6 +2762,19 @@ StopServer(*) {
             }
 
             mysqlAlive := (localMysqlPID && ProcessExist(localMysqlPID))
+            if mysqlAlive && FileExist(MysqlAdminExe) {
+                if !mysqlShutdownSent && (A_TickCount - lastMysqlAttempt >= 250) {
+                    lastMysqlAttempt := A_TickCount
+                    mysqlShutdownSent := SendMysqlShutdown(mysqlCandidatePorts)
+                } else if mysqlShutdownSent && !mysqlRetry1Done && elapsed >= 3000 {
+                    mysqlRetry1Done := true
+                    SendMysqlShutdown(mysqlCandidatePorts)
+                } else if mysqlShutdownSent && !mysqlRetry2Done && elapsed >= 7500 {
+                    mysqlRetry2Done := true
+                    SendMysqlShutdown(mysqlCandidatePorts)
+                }
+            }
+
             if !nginxAlive && !mysqlAlive
                 break
             if !nginxAlive && elapsed >= 15000
@@ -2732,13 +2802,16 @@ StopServer(*) {
     }
 
     if stopFailed {
+        lastMysqlErr := ReadLastLogLine(LogsDir "\mysql_error.log")
         MsgBox(
             L(
-                "Не вдалося штатно зупинити MariaDB (можливо, змінено пароль root або процес ще записує дані)."
+                "Не вдалося штатно зупинити MariaDB (можливо, змінено пароль root, процес завис або ще записує дані)."
                 . "`n`nНовий процес не запускатиметься, щоб не пошкодити бази даних."
+                . (lastMysqlErr != "" ? "`n`n" lastMysqlErr : "")
                 . "`n`nПеревір logs/mysql_error.log.",
                 "MariaDB could not be stopped cleanly."
                 . "`n`nA new process will not be started to protect your databases."
+                . (lastMysqlErr != "" ? "`n`n" lastMysqlErr : "")
                 . "`n`nCheck logs/mysql_error.log."
             ),
             "UAServer",
@@ -3029,7 +3102,7 @@ StartGitHubAutoUpdate(downloadUrl, targetTag) {
         . "    $handler.AllowAutoRedirect = $true`r`n"
         . "    $client = New-Object System.Net.Http.HttpClient($handler)`r`n"
         . "    $client.Timeout = [TimeSpan]::FromMinutes(30)`r`n"
-        . "    $client.DefaultRequestHeaders.UserAgent.ParseAdd('UAServer-AutoUpdater/8.5.10')`r`n"
+        . "    $client.DefaultRequestHeaders.UserAgent.ParseAdd('UAServer-AutoUpdater/8.5.11')`r`n"
         . "    $resp = $client.GetAsync('" psUrl "', [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()`r`n"
         . "    $resp.EnsureSuccessStatusCode()`r`n"
         . "    $total = $resp.Content.Headers.ContentLength`r`n"
