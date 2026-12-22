@@ -17,7 +17,7 @@ permissions:
 jobs:
   build:
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 15
 
     steps:
       - name: Get source
@@ -38,10 +38,11 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
           $tmp = Join-Path $env:RUNNER_TEMP 'downloads'
           New-Item -ItemType Directory -Force -Path $tmp | Out-Null
-          Invoke-WebRequest 'https://windows.php.net/downloads/releases/archives/php-8.5.1-nts-Win32-vs17-x64.zip' -OutFile "$tmp\php85.zip"
-          Invoke-WebRequest 'https://windows.php.net/downloads/releases/archives/php-7.4.33-nts-Win32-vc15-x64.zip' -OutFile "$tmp\php74.zip"
+          Invoke-WebRequest 'https://windows.php.net/downloads/releases/archives/php-8.5.1-nts-Win32-vs17-x64.zip' -OutFile "$tmp\php85.zip" -TimeoutSec 180
+          Invoke-WebRequest 'https://windows.php.net/downloads/releases/archives/php-7.4.33-nts-Win32-vc15-x64.zip' -OutFile "$tmp\php74.zip" -TimeoutSec 180
           Expand-Archive "$tmp\php85.zip" "$env:STAGE\bin\php85" -Force
           Expand-Archive "$tmp\php74.zip" "$env:STAGE\bin\php74" -Force
           foreach ($phpDir in @("$env:STAGE\bin\php85", "$env:STAGE\bin\php74")) {
@@ -56,15 +57,17 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          Invoke-WebRequest 'https://curl.se/ca/cacert.pem' -OutFile "$env:STAGE\app\cacert.pem"
+          $ProgressPreference = 'SilentlyContinue'
+          Invoke-WebRequest 'https://curl.se/ca/cacert.pem' -OutFile "$env:STAGE\app\cacert.pem" -TimeoutSec 60
           if ((Get-Item "$env:STAGE\app\cacert.pem").Length -lt 100000) { throw 'cacert.pem download failed.' }
 
       - name: Download official MariaDB ZIP
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
           $tmp = Join-Path $env:RUNNER_TEMP 'downloads'
-          Invoke-WebRequest 'https://dlm.mariadb.com/MariaDB/mariadb-12.1.2/winx64-packages/mariadb-12.1.2-winx64.zip' -OutFile "$tmp\mariadb.zip"
+          Invoke-WebRequest 'https://dlm.mariadb.com/MariaDB/mariadb-12.1.2/winx64-packages/mariadb-12.1.2-winx64.zip' -OutFile "$tmp\mariadb.zip" -TimeoutSec 240
           $extract = Join-Path $tmp 'mariadb'
           Expand-Archive "$tmp\mariadb.zip" $extract -Force
           $root = Get-ChildItem $extract -Directory | Select-Object -First 1
@@ -141,15 +144,34 @@ jobs:
             'performance_schema=OFF'
             'sql_mode=NO_ENGINE_SUBSTITUTION'
           ) -join "`n" | Set-Content $smokeIni -Encoding ASCII
-          & "$mysqlStage\bin\mysqld.exe" "--defaults-file=$smokeIni" --validate-config
-          if ($LASTEXITCODE -ne 0) { throw "MariaDB my.ini validation failed with exit code $LASTEXITCODE" }
+          $psi = [System.Diagnostics.ProcessStartInfo]::new()
+          $psi.FileName = "$mysqlStage\bin\mysqld.exe"
+          $psi.Arguments = "--defaults-file=`"$smokeIni`" --help --verbose"
+          $psi.UseShellExecute = $false
+          $psi.CreateNoWindow = $true
+          $psi.RedirectStandardOutput = $true
+          $psi.RedirectStandardError = $true
+          $proc = [System.Diagnostics.Process]::Start($psi)
+          $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+          $stderrTask = $proc.StandardError.ReadToEndAsync()
+          if (!$proc.WaitForExit(20000)) {
+            try { $proc.Kill($true) } catch {}
+            throw 'MariaDB my.ini check timed out after 20s.'
+          }
+          $null = $stdoutTask.GetAwaiter().GetResult()
+          $stderrText = $stderrTask.GetAwaiter().GetResult()
+          if ($proc.ExitCode -ne 0 -or $stderrText -match 'unknown (variable|option)') {
+            throw "MariaDB my.ini check failed (exit $($proc.ExitCode)): $stderrText"
+          }
+          Write-Host 'MariaDB my.ini check passed.'
 
       - name: Download official Nginx and phpMyAdmin
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
           $tmp = Join-Path $env:RUNNER_TEMP 'downloads'
-          Invoke-WebRequest 'https://nginx.org/download/nginx-1.30.8.zip' -OutFile "$tmp\nginx.zip"
+          Invoke-WebRequest 'https://nginx.org/download/nginx-1.30.8.zip' -OutFile "$tmp\nginx.zip" -TimeoutSec 120
           $nginxExtract = Join-Path $tmp 'nginx'
           Expand-Archive "$tmp\nginx.zip" $nginxExtract -Force
           $nginxRoot = Get-ChildItem $nginxExtract -Directory | Select-Object -First 1
@@ -158,7 +180,7 @@ jobs:
           Remove-Item "$env:STAGE\bin\nginx\docs", "$env:STAGE\bin\nginx\html" -Recurse -Force -ErrorAction SilentlyContinue
           if (!(Test-Path "$env:STAGE\bin\nginx\nginx.exe")) { throw 'Nginx executable is missing.' }
 
-          Invoke-WebRequest 'https://files.phpmyadmin.net/phpMyAdmin/5.2.3/phpMyAdmin-5.2.3-all-languages.zip' -OutFile "$tmp\phpmyadmin.zip"
+          Invoke-WebRequest 'https://files.phpmyadmin.net/phpMyAdmin/5.2.3/phpMyAdmin-5.2.3-all-languages.zip' -OutFile "$tmp\phpmyadmin.zip" -TimeoutSec 180
           $pmaExtract = Join-Path $tmp 'phpmyadmin'
           Expand-Archive "$tmp\phpmyadmin.zip" $pmaExtract -Force
           $pmaRoot = Get-ChildItem $pmaExtract -Directory | Select-Object -First 1
@@ -197,13 +219,14 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
           $ahkZip = Join-Path $env:RUNNER_TEMP 'AutoHotkey-v2.zip'
           $ahkRoot = Join-Path $env:RUNNER_TEMP 'AutoHotkey-v2'
           $compilerZip = Join-Path $env:RUNNER_TEMP 'Ahk2Exe.zip'
           $compilerRoot = Join-Path $env:RUNNER_TEMP 'Ahk2Exe'
-          Invoke-WebRequest 'https://github.com/AutoHotkey/AutoHotkey/releases/download/v2.0.19/AutoHotkey_2.0.19.zip' -OutFile $ahkZip
+          Invoke-WebRequest 'https://github.com/AutoHotkey/AutoHotkey/releases/download/v2.0.19/AutoHotkey_2.0.19.zip' -OutFile $ahkZip -TimeoutSec 120
           Expand-Archive $ahkZip $ahkRoot -Force
-          Invoke-WebRequest 'https://github.com/AutoHotkey/Ahk2Exe/releases/download/Ahk2Exe1.1.37.02a2/Ahk2Exe1.1.37.02a2.zip' -OutFile $compilerZip
+          Invoke-WebRequest 'https://github.com/AutoHotkey/Ahk2Exe/releases/download/Ahk2Exe1.1.37.02a2/Ahk2Exe1.1.37.02a2.zip' -OutFile $compilerZip -TimeoutSec 120
           Expand-Archive $compilerZip $compilerRoot -Force
           $compiler = Get-ChildItem $compilerRoot -Filter 'Ahk2Exe.exe' -Recurse | Select-Object -First 1
           $base = Get-ChildItem $ahkRoot -Filter 'AutoHotkey64.exe' -Recurse | Select-Object -First 1
@@ -216,7 +239,6 @@ jobs:
           [System.IO.File]::WriteAllText("$env:GITHUB_WORKSPACE\UAServer.ahk", $ahkContent, [System.Text.UTF8Encoding]::new($false))
           Set-Content "$env:STAGE\app\version.txt" -Value $releaseTag -Encoding UTF8
 
-          Copy-Item 'UAServer.ahk' "$env:STAGE\UAServer.ahk"
           Copy-Item 'logo.ico' "$env:STAGE\logo.ico"
           Copy-Item 'start' "$env:STAGE\start" -Recurse -Force
 
